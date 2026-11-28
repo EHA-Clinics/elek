@@ -40,6 +40,8 @@ export interface ActionInputs {
    * which is exactly the behaviour before this input existed.
    */
   openRouterProviderPreferences?: Record<string, unknown>;
+  /** Optional request output ceilings, keyed by canonical OpenRouter model ID. */
+  openRouterModelMaxTokens?: Record<string, number>;
   /** Explicit OpenRouter capability policy; absent entries preserve Pi effort control. */
   openRouterReasoningModes?: ReasoningModes;
   /** Optional OpenRouter budget; replaces effort/enabled. Provider support determines enforcement. */

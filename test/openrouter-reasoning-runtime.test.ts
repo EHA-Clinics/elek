@@ -11,7 +11,7 @@ import type { ModelSpec, ReviewJob } from "../src/review/strategy";
 
 const MIMO = "xiaomi/mimo-v2.5-pro";
 const PRO = "deepseek/deepseek-v4-pro";
-const ROUTING = { require_parameters: true, data_collection: "deny", ignore: ["digitalocean"], allow_fallbacks: true };
+const ROUTING = { require_parameters: true, data_collection: "deny", ignore: ["digitalocean"], allow_fallbacks: true, max_price: { prompt: 1.4, completion: 4.4 } };
 
 describe("pinned Pi reasoning extension under Node", () => {
   it("observes real requests, isolates concurrent modes, records failure and resolves failover", async () => {
@@ -86,6 +86,17 @@ describe("pinned Pi reasoning extension under Node", () => {
       expect(capped.conclusion).toBe("success");
       expect(requests.at(-1)?.reasoning).toEqual({ max_tokens: 64 });
       expect(capped.reasoning).toMatchObject({ effectiveControl: "max-tokens", maxTokens: 64 });
+      const outputLimits = { [MIMO]: 8192, [PRO]: 512 };
+      for (const [id, limit] of Object.entries(outputLimits)) {
+        const result = await runPi("synthetic output limit", {
+          ...inputs, model: `openrouter/${id}`, thinking: "off", openRouterReasoningModes: {},
+          openRouterModelMaxTokens: outputLimits,
+        }, undefined, false, { promptName: `output-limit-${limit}` });
+        expect(result.conclusion).toBe("success");
+        expect(requests.at(-1)).toMatchObject({ model: id, max_tokens: limit, provider: ROUTING });
+        expect(requests.at(-1)).not.toHaveProperty("max_completion_tokens");
+        expect(result.reasoning).toMatchObject({ effectiveControl: "off", adapted: false });
+      }
       const nonrouter = await runPi("synthetic other provider", { ...inputs, provider: "fixture", model: "fixture/plain" }, undefined, false, { promptName: "nonrouter" });
       expect(nonrouter.conclusion).toBe("success");
       expect(nonrouter.reasoning).toBeUndefined();

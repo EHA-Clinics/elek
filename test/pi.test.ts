@@ -672,8 +672,33 @@ describe("runPi stream-idle watchdog", () => {
         cacheWriteTokens: 5_000,
         outputTokens: 3_100,
       });
-      // The cost fields keep their existing final-turn meaning in this change.
-      expect(result.usage.inputTokens).toBe(696);
+      expect(result.usage).toMatchObject({ inputTokens: 61_896, outputTokens: 3_100, estimated: true });
+    } finally {
+      cleanup();
+    }
+  }, 20_000);
+
+  it.each([false, true])("sums all billed turns, including a retry and an interrupted last turn (mixed=%p)", async (mixed) => {
+    const { cleanup } = fakePi("all-turn-cost", [
+      "#!/usr/bin/env node",
+      "const emit = (o) => console.log(JSON.stringify(o));",
+      "const turn = (usage, stopReason) => ({ role: 'assistant', content: [{ type: 'text', text: 'candidate' }], usage, stopReason });",
+      "const first = turn({ input: 40000, output: 1000, cost: { total: 0.10 } }, 'toolUse');",
+      `const second = turn({ input: 10000, output: 2000, ${mixed ? "" : "cost: { total: 0.06 }"} }, 'error');`,
+      "const last = turn({ input: 1000, output: 400, cost: { total: 0.03 } }, 'aborted');",
+      "emit({ type: 'message_end', message: first });",
+      "emit({ type: 'message_end', message: second });",
+      "emit({ type: 'agent_end', messages: [first, second] });",
+      "emit({ type: 'message_end', message: last }); process.exit(1);",
+    ]);
+    try {
+      const result = await runPi("review", { ...baseInputs, provider: "openrouter", model: "test/model",
+        costRates: "openrouter/test/model=3:5", runTimeoutSeconds: 60 },
+        undefined, false, { promptName: "all-turn-cost" });
+      expect(result.usage).toMatchObject({
+        inputTokens: 51_000, outputTokens: 3_400, estimated: mixed, source: mixed ? "override" : "provider",
+      });
+      expect(result.costUsd).toBeCloseTo(mixed ? 0.17 : 0.19, 8);
     } finally {
       cleanup();
     }

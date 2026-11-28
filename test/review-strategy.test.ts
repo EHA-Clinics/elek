@@ -471,6 +471,21 @@ describe("review strategy", () => {
     expect(support.warning).toContain("requires a pull request");
   });
 
+  it("shares the prefix through identical diffs across reviewers", () => {
+    const promptFor = (id: string, modelLabel: string) => buildLensPrompt({
+      data: dataFixture,
+      userRequest: "review this",
+      modelLabel,
+      lens: { id, title: `${id} Review`, focus: `Focus on ${id}` },
+    });
+    const risk = promptFor("risk", "openrouter/deepseek/deepseek-v4.1-flash");
+    const design = promptFor("design", "openrouter/z-ai/glm-5.3-flash");
+    const end = "</changed_files>";
+    expect(risk.split(end)[0]).toEqual(design.split(end)[0]);
+    expect(risk.split(end)[1]).toContain("Your lens: risk Review");
+    expect(design.split(end)[1]).toContain("Reviewer model: openrouter/z-ai/glm-5.3-flash");
+  });
+
   it("builds a lens prompt with the lens focus and diff context", () => {
     const prompt = buildLensPrompt({
       data: dataFixture,

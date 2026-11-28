@@ -15,6 +15,7 @@ import { tmpdir } from "os";
 import { pathToFileURL } from "node:url";
 import {
   parseOpenRouterProviderPreferences,
+  parseOpenRouterModelMaxTokens,
   buildModelsJson,
   writeRoutingConfig,
   modelSlug,
@@ -75,6 +76,23 @@ describe("parseOpenRouterProviderPreferences", () => {
     for (const key of OPENROUTER_ROUTING_KEYS) {
       expect(() => parseOpenRouterProviderPreferences(JSON.stringify({ [key]: true }))).not.toThrow();
     }
+  });
+});
+
+describe("parseOpenRouterModelMaxTokens", () => {
+  it("accepts an empty input and canonicalizes the optional provider prefix", () => {
+    expect(parseOpenRouterModelMaxTokens(" ")).toEqual({});
+    expect(parseOpenRouterModelMaxTokens('{"openrouter/z-ai/glm-5.3-flash":8192}'))
+      .toEqual({ "z-ai/glm-5.3-flash": 8192 });
+  });
+
+  it.each([
+    "[]", "null", "not json", '{"glm-5.3-flash":8192}', '{"z-ai/glm-5.3-flash":0}',
+    '{"z-ai/glm-5.3-flash":1.5}', '{"z-ai/glm-5.3-flash":"8192"}',
+    '{"z-ai/glm-5.3-flash":8192,"openrouter/z-ai/glm-5.3-flash":8192}',
+    '{"z-ai/glm-5.3-flash":8192,"z-ai/glm-5.3-flash":4096}',
+  ])("rejects invalid or ambiguous limits: %s", (raw) => {
+    expect(() => parseOpenRouterModelMaxTokens(raw)).toThrow(/openrouter_model_max_tokens/);
   });
 });
 

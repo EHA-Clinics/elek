@@ -129,6 +129,13 @@ inputs:
       execution. Example: {"xiaomi/mimo-v2.5-pro":{"mode":"enabled","max_tokens":12000}}.
     required: false
     default: ""
+  openrouter_model_max_tokens:
+    description: >-
+      JSON map of canonical OpenRouter model IDs to positive integer output caps.
+      Sets the request's max_tokens (visible output plus reasoning) without raising a smaller
+      Pi limit. An optional openrouter/ prefix is normalized. Empty leaves output limits unchanged.
+    required: false
+    default: ""
   reasoning_max_tokens:
     description: >-
       Optional OpenRouter reasoning token budget. Replaces effort/enabled with max_tokens;
@@ -448,6 +455,7 @@ runs:
         INPUT_JOB_TIMEOUT_MINUTES: ${{ inputs.job_timeout_minutes }}
         INPUT_OPENROUTER_PROVIDER_PREFERENCES: ${{ inputs.openrouter_provider_preferences }}
         INPUT_OPENROUTER_MODEL_REASONING_MODES: ${{ inputs.openrouter_model_reasoning_modes }}
+        INPUT_OPENROUTER_MODEL_MAX_TOKENS: ${{ inputs.openrouter_model_max_tokens }}
         INPUT_REASONING_MAX_TOKENS: ${{ inputs.reasoning_max_tokens }}
         INPUT_STALL_TIMEOUT_SECONDS: ${{ inputs.stall_timeout_seconds }}
         INPUT_FIRST_TURN_TIMEOUT_SECONDS: ${{ inputs.first_turn_timeout_seconds }}

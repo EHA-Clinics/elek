@@ -394,6 +394,7 @@ export async function runPi(
   let toolSuccessCount = 0;
   let promptUsage: PromptUsageTelemetry | undefined;
   let observedCost: ReviewCost | undefined;
+  let unpricedTurn = false;
   let sawAssistantMessageEnd = false;
 
   function recordAssistantUsage(message: PiAssistantMessage): void {
@@ -405,7 +406,10 @@ export async function runPi(
         output: extractAssistantText(message),
         costRates: inputs.costRates,
       }));
-    if (!cost) return;
+    if (!cost) {
+      unpricedTurn = true;
+      return;
+    }
     if (!observedCost) {
       observedCost = cost;
       return;
@@ -790,6 +794,7 @@ export async function runPi(
         output,
         costRates: inputs.costRates,
       });
+      usage.estimated ||= unpricedTurn;
       const stopReason = finalAssistant?.stopReason;
       const isErrorStop = stopReason === "error" || stopReason === "aborted";
       const messageProviderError = providerErrorFromMessage(lastErrorMessage);

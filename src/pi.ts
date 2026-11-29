@@ -23,7 +23,7 @@
 import { spawn } from "child_process";
 import { writeFileSync, mkdirSync, existsSync } from "fs";
 import { dirname, join, resolve } from "path";
-import { writeRoutingConfig } from "./openrouter-routing.js";
+import { OPENROUTER_OUTPUT_LIMIT_ENV, outputLimitForModel, writeRoutingConfig } from "./openrouter-routing.js";
 import { lookupGenerationRecord, isGenerationLookupApplicable } from "./openrouter-generation.js";
 import { reasoningBudgets,
   REASONING_MAX_TOKENS_ENV, REASONING_MODES_ENV, REASONING_THINKING_ENV, REASONING_TELEMETRY_PREFIX, REASONING_NOT_APPLICABLE,
@@ -393,6 +393,34 @@ export async function runPi(
   let toolErrorCount = 0;
   let toolSuccessCount = 0;
   let promptUsage: PromptUsageTelemetry | undefined;
+  let observedCost: ReviewCost | undefined;
+  let unpricedTurn = false;
+  let sawAssistantMessageEnd = false;
+
+  function recordAssistantUsage(message: PiAssistantMessage): void {
+    promptUsage = addPromptUsage(promptUsage, message.usage);
+    const cost = turnCostFromPi(message, runModelLabel, inputs.costRates) ??
+      (message.stopReason === "error" || message.stopReason === "aborted" ? undefined : estimateRunCost({
+        modelLabel: runModelLabel,
+        prompt,
+        output: extractAssistantText(message),
+        costRates: inputs.costRates,
+      }));
+    if (!cost) {
+      unpricedTurn = true;
+      return;
+    }
+    if (!observedCost) {
+      observedCost = cost;
+      return;
+    }
+    observedCost.inputTokens += cost.inputTokens;
+    observedCost.outputTokens += cost.outputTokens;
+    observedCost.costUsd += cost.costUsd;
+    observedCost.estimated ||= cost.estimated;
+    if (cost.source !== "provider") observedCost.source = cost.source;
+  }
+
   let turnCount = 0;
   let providerRetries = 0;
   let finalAssistant: PiAssistantMessage | undefined;
@@ -704,7 +732,8 @@ export async function runPi(
             finalAssistant = msg;
             if (msg.errorMessage) lastErrorMessage = msg.errorMessage;
             // Counted here, once per model call. agent_end repeats every message.
-            promptUsage = addPromptUsage(promptUsage, msg.usage);
+            sawAssistantMessageEnd = true;
+            recordAssistantUsage(msg);
           }
           break;
         }
@@ -715,14 +744,15 @@ export async function runPi(
             (m: any) => m?.role === "assistant",
           );
           if (messages.length > 0) {
-            // A stream that reported usage only here (no assistant message_end) is
-            // folded once; otherwise message_end already counted every message.
-            if (promptUsage === undefined) {
-              for (const m of messages) promptUsage = addPromptUsage(promptUsage, m.usage);
+            // Pi repeats this agent episode's messages here. Count the transcript
+            // only if the episode did not stream assistant message_end events.
+            if (!sawAssistantMessageEnd) {
+              for (const message of messages) recordAssistantUsage(message);
             }
             finalAssistant = messages[messages.length - 1];
             if (finalAssistant?.errorMessage) lastErrorMessage = finalAssistant.errorMessage;
           }
+          sawAssistantMessageEnd = false;
           break;
         }
       }
@@ -758,12 +788,13 @@ export async function runPi(
       const output = useJsonMode
         ? (extractAssistantText(finalAssistant) || streamingText.trim())
         : stdoutRaw.trim();
-      const usage = exactRunCostFromPi(finalAssistant, runModelLabel, inputs.costRates) ?? estimateRunCost({
+      const usage = observedCost ?? estimateRunCost({
         modelLabel: runModelLabel,
         prompt,
         output,
         costRates: inputs.costRates,
       });
+      usage.estimated ||= unpricedTurn;
       const stopReason = finalAssistant?.stopReason;
       const isErrorStop = stopReason === "error" || stopReason === "aborted";
       const messageProviderError = providerErrorFromMessage(lastErrorMessage);
@@ -786,7 +817,7 @@ export async function runPi(
       // one whose serving endpoint is worth knowing.
       const generationFields = await captureGeneration(finalAssistant);
 
-      const missingReasoning = needsReasoningExtension(inputs) && !reasoningObserved;
+      const missingReasoning = needsOpenRouterExtension(inputs) && !reasoningObserved;
       const otherwiseSuccessful = !terminationMessage && code === 0 && Boolean(output) && !isErrorStop;
       if (!terminationMessage && code === 0 && output && !isErrorStop && !missingReasoning) {
         resolve({
@@ -918,7 +949,7 @@ async function captureGeneration(
 
 /** Concatenate the text content blocks of an assistant message. */
 function extractAssistantText(msg?: PiAssistantMessage): string {
-  if (!msg) return "";
+  if (!Array.isArray(msg?.content)) return "";
   return msg.content
     .filter((c): c is PiTextContent => c.type === "text" && typeof (c as PiTextContent).text === "string")
     .map((c) => c.text)
@@ -926,12 +957,12 @@ function extractAssistantText(msg?: PiAssistantMessage): string {
     .trim();
 }
 
-function exactRunCostFromPi(
-  msg: PiAssistantMessage | undefined,
+function turnCostFromPi(
+  msg: PiAssistantMessage,
   modelLabel: string,
   costRates: string,
 ): ReviewCost | undefined {
-  const usage = msg?.usage;
+  const usage = msg.usage;
   if (!usage) return undefined;
   const inputTokens = firstNonNegativeInteger(
     usage.input,
@@ -943,12 +974,11 @@ function exactRunCostFromPi(
     usage.outputTokens,
     usage.completionTokens,
   );
-  if (inputTokens === undefined && outputTokens === undefined) return undefined;
   const safeInput = inputTokens ?? 0;
   const safeOutput = outputTokens ?? 0;
-  if (safeInput === 0 && safeOutput === 0) return undefined;
-
   const providerCost = nonNegativeNumber(usage.cost?.total);
+  const cached = (firstNonNegativeInteger(usage.cacheRead) ?? 0) + (firstNonNegativeInteger(usage.cacheWrite) ?? 0);
+  if (safeInput + safeOutput + cached === 0 && (providerCost ?? 0) === 0) return undefined;
   if (providerCost !== undefined) {
     return {
       inputTokens: safeInput,
@@ -1059,7 +1089,7 @@ export function buildPiArgs(
   }
   // A configured map observes each attempt, including unchanged effort-mode payloads.
   // This makes telemetry reflect Pi's resolved model and thinking-level mapping.
-  if (needsReasoningExtension(inputs)) {
+  if (needsOpenRouterExtension(inputs)) {
     args.push("-e", localPiReasoningCapPath());
   }
 
@@ -1115,8 +1145,10 @@ function usesReadonlyReviewTools(inputs: ActionInputs): boolean {
   return hasReadonlyTool && !hasMutationTool;
 }
 
-function needsReasoningExtension(inputs: ActionInputs): boolean {
-  return inputs.reasoningMaxTokens !== undefined || Object.keys(inputs.openRouterReasoningModes ?? {}).length > 0;
+function needsOpenRouterExtension(inputs: ActionInputs): boolean {
+  return inputs.reasoningMaxTokens !== undefined ||
+    Object.keys(inputs.openRouterReasoningModes ?? {}).length > 0 ||
+    (inputs.provider === "openrouter" && outputLimitForModel(inputs.openRouterModelMaxTokens, inputs.model) !== undefined);
 }
 
 /**
@@ -1131,9 +1163,13 @@ function needsReasoningExtension(inputs: ActionInputs): boolean {
  */
 function buildPiEnv(inputs: ActionInputs): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
-  if (needsReasoningExtension(inputs)) {
+  if (needsOpenRouterExtension(inputs)) {
     env[REASONING_MODES_ENV] = JSON.stringify(inputs.openRouterReasoningModes ?? {});
     env[REASONING_THINKING_ENV] = inputs.thinking.trim().toLowerCase();
+    const outputLimit = outputLimitForModel(inputs.openRouterModelMaxTokens, inputs.model);
+    if (inputs.provider === "openrouter" && outputLimit !== undefined) {
+      env[OPENROUTER_OUTPUT_LIMIT_ENV] = String(outputLimit);
+    }
     if (inputs.reasoningMaxTokens !== undefined) env[REASONING_MAX_TOKENS_ENV] = String(inputs.reasoningMaxTokens);
   }
 

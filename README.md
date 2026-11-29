@@ -369,6 +369,7 @@ limit is distinct from the optional nested reasoning budget below, including whe
 | Input | Default | Behavior |
 |---|---|---|
 | `openrouter_model_reasoning_modes` | _(empty)_ | Per-model control: `effort`, `enabled`, or `{"mode": …, "max_tokens": N}` to cap that model alone |
+| `openrouter_model_max_tokens` | _(empty)_ | JSON map from canonical OpenRouter model IDs to output caps for reasoning and visible tokens. A lower Pi limit still applies. |
 | `reasoning_max_tokens` | _(unset)_ | GLOBAL token budget replacing both effort and enabled for every model |
 
 A token budget has precedence over either mode; only one of `effort`, `enabled`, or `max_tokens`

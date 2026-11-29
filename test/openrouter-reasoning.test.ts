@@ -22,6 +22,31 @@ describe("OpenRouter reasoning contract", () => {
       if (original === undefined) delete process.env[name]; else process.env[name] = original;
     }
   });
+  it("rejects an output cap that makes its model's effective reasoning budget too large", () => {
+    const caps = "INPUT_OPENROUTER_MODEL_MAX_TOKENS";
+    const perModel = "INPUT_OPENROUTER_MODEL_REASONING_MODES";
+    const global = "INPUT_REASONING_MAX_TOKENS";
+    const previous = [caps, perModel, global].map((key) => [key, process.env[key]] as const);
+    const glm = "z-ai/glm-5.3-flash";
+    try {
+      process.env[caps] = JSON.stringify({ [`openrouter/${mimo.id}`]: 8192, [glm]: 16384 });
+      process.env[perModel] = JSON.stringify({ [mimo.id]: { mode: "enabled", max_tokens: 8192 } });
+      process.env[global] = "4096";
+      expect(() => parseInputs()).toThrow(/xiaomi\/mimo-v2\.5-pro.*reasoning.*openrouter_model_max_tokens/);
+
+      process.env[perModel] = JSON.stringify({ [mimo.id]: { mode: "enabled", max_tokens: 4096 } });
+      process.env[global] = "17000";
+      expect(() => parseInputs()).toThrow(/z-ai\/glm-5\.3-flash.*reasoning.*openrouter_model_max_tokens/);
+
+      process.env[global] = "12000"; // OK: MiMo's smaller per-model budget takes precedence.
+      expect(parseInputs().openRouterModelMaxTokens).toEqual({ [mimo.id]: 8192, [glm]: 16384 });
+    } finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]; else process.env[key] = value;
+      }
+    }
+  });
+
   it("normalizes canonical keys and preserves the empty default", () => {
     expect(parseReasoningModes("")).toEqual({});
     expect(parseReasoningModes('{"openrouter/xiaomi/mimo-v2.5-pro":"enabled"}')).toEqual(modes);

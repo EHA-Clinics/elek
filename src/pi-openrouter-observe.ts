@@ -1,4 +1,5 @@
 /** Request shaping and control-only telemetry; never write to Pi's JSON stdout. */
+import { OPENROUTER_OUTPUT_LIMIT_ENV } from "./openrouter-routing.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   parseReasoningModes, shapeReasoningRequest,
@@ -13,6 +14,7 @@ export default function registerReasoningControl(pi: ExtensionAPI): void {
   const modes = parseReasoningModes(process.env[REASONING_MODES_ENV] || "");
   const rawCap = process.env[REASONING_MAX_TOKENS_ENV];
   const maxTokens = rawCap === undefined ? undefined : Number(rawCap);
+  const outputLimit = Number(process.env[OPENROUTER_OUTPUT_LIMIT_ENV]);
   const requestedThinking = process.env[REASONING_THINKING_ENV] || "high";
   let lastTelemetry = "";
   pi.on("before_provider_request", (event, ctx) => {
@@ -30,6 +32,12 @@ export default function registerReasoningControl(pi: ExtensionAPI): void {
       process.stderr.write(`${REASONING_TELEMETRY_PREFIX}${telemetry}\n`);
       lastTelemetry = telemetry;
     }
-    return shaped.payload;
+    if (!Number.isSafeInteger(outputLimit) || outputLimit < 1) return shaped.payload;
+    const { max_completion_tokens, max_tokens, ...rest } = shaped.payload ?? event.payload as Record<string, unknown>;
+    const limits = [outputLimit];
+    for (const limit of [max_completion_tokens, max_tokens]) {
+      if (typeof limit === "number" && limit > 0) limits.push(limit);
+    }
+    return { ...rest, max_tokens: Math.min(...limits) };
   });
 }

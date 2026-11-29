@@ -5,8 +5,8 @@
 import * as core from "@actions/core";
 import { readFileSync } from "fs";
 import type { GitHubEntityContext, ActionInputs } from "../types.js";
-import { parseReasoningModes } from "../openrouter-reasoning.js";
-import { parseOpenRouterProviderPreferences } from "../openrouter-routing.js";
+import { parseReasoningModes, resolveReasoningControl } from "../openrouter-reasoning.js";
+import { parseOpenRouterModelMaxTokens, parseOpenRouterProviderPreferences } from "../openrouter-routing.js";
 
 function parseBooleanInput(value: string, defaultValue: boolean): boolean {
   const normalized = value.trim().toLowerCase();
@@ -312,6 +312,16 @@ export function parseMaxDegradedLensesInput(value: string): number {
 }
 
 export function parseInputs(): ActionInputs {
+  const openRouterModelMaxTokens = parseOpenRouterModelMaxTokens(core.getInput("openrouter_model_max_tokens"));
+  const openRouterReasoningModes = parseReasoningModes(core.getInput("openrouter_model_reasoning_modes"));
+  const reasoningMaxTokens = parseReasoningMaxTokensInput(core.getInput("reasoning_max_tokens"));
+  for (const [model, outputLimit] of Object.entries(openRouterModelMaxTokens)) {
+    const reasoningBudget = resolveReasoningControl(openRouterReasoningModes, model).maxTokens ?? reasoningMaxTokens;
+    if (reasoningBudget !== undefined && reasoningBudget >= outputLimit) {
+      throw new Error(`OpenRouter model ${model}: reasoning max_tokens (${reasoningBudget}) must be below openrouter_model_max_tokens (${outputLimit}).`);
+    }
+  }
+
   return {
     triggerPhrase: core.getInput("trigger_phrase") || "@pi",
     provider: core.getInput("provider") || "anthropic",
@@ -328,8 +338,9 @@ export function parseInputs(): ActionInputs {
     openRouterProviderPreferences: parseOpenRouterProviderPreferences(
       core.getInput("openrouter_provider_preferences"),
     ),
-    openRouterReasoningModes: parseReasoningModes(core.getInput("openrouter_model_reasoning_modes")),
-    reasoningMaxTokens: parseReasoningMaxTokensInput(core.getInput("reasoning_max_tokens")),
+    openRouterModelMaxTokens,
+    openRouterReasoningModes,
+    reasoningMaxTokens,
     stallTimeoutSeconds: parseStallTimeoutSecondsInput(core.getInput("stall_timeout_seconds")),
     firstTurnTimeoutSeconds: parseFirstTurnTimeoutSecondsInput(core.getInput("first_turn_timeout_seconds")),
     tools: core.getInput("tools") || "",

@@ -990,9 +990,6 @@ export function buildLensPrompt(params: {
   return [
     `You are an independent read-only reviewer for elek.`,
     ``,
-    `Your lens: ${lens.title}`,
-    `Focus: ${lens.focus}`,
-    ``,
     `Available tools: \`read\`, \`grep\`, \`find\`, \`ls\` — use them to inspect surrounding code before reporting.`,
     ``,
     `Hard constraints:`,
@@ -1028,7 +1025,6 @@ export function buildLensPrompt(params: {
     `Author: ${data.author}`,
     `Entity: #${data.entityNumber}`,
     isPR && data.pr ? `Branch: ${data.pr.headRef} -> ${data.pr.baseRef}` : "",
-    `Reviewer model: ${modelLabel}`,
     `</context>`,
     ``,
     `<body>`,
@@ -1053,6 +1049,10 @@ export function buildLensPrompt(params: {
     ),
     "```",
     `</changed_files>`,
+    ``,
+    `Your lens: ${lens.title}`,
+    `Focus: ${lens.focus}`,
+    `Reviewer model: ${modelLabel}`,
     ``,
     includeDiscussion && data.comments.length
       ? `<comments>\n${data.comments.map((c) => `- ${c}`).join("\n")}\n</comments>\n`

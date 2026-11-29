@@ -27,6 +27,8 @@
  * key and callers may have a considered reason; nothing here encourages it.
  */
 
+import { parseDocument } from "yaml";
+import { normalizeReasoningModel } from "./openrouter-reasoning.js";
 import { mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 
@@ -99,6 +101,34 @@ export function parseOpenRouterProviderPreferences(
   }
 
   return parsed as Record<string, unknown>;
+}
+
+export const OPENROUTER_OUTPUT_LIMIT_ENV = "ELEK_OPENROUTER_OUTPUT_LIMIT";
+
+export function parseOpenRouterModelMaxTokens(raw: string): Record<string, number> {
+  if (!raw.trim()) return {};
+  const invalid = () => new Error(
+    "Invalid openrouter_model_max_tokens: expected canonical model IDs mapped to positive safe integers, without duplicate keys.",
+  );
+  let values: unknown;
+  try { values = JSON.parse(raw); } catch { throw invalid(); }
+  if (!values || typeof values !== "object" || Array.isArray(values)) throw invalid();
+  if (parseDocument(raw, { uniqueKeys: true }).errors.length > 0) throw invalid();
+  const limits: Record<string, number> = {};
+  for (const [key, value] of Object.entries(values)) {
+    const id = normalizeReasoningModel(key);
+    if (!/^[a-z0-9~][a-z0-9._~-]*\/[a-z0-9][a-z0-9._:-]*$/.test(id) ||
+        typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || Object.hasOwn(limits, id)) {
+      throw invalid();
+    }
+    limits[id] = value;
+  }
+  return limits;
+}
+
+export function outputLimitForModel(limits: Record<string, number> | undefined, model: string): number | undefined {
+  const id = normalizeReasoningModel(model);
+  return limits && Object.hasOwn(limits, id) ? limits[id] : undefined;
 }
 
 /**

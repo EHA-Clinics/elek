@@ -672,12 +672,93 @@ describe("runPi stream-idle watchdog", () => {
         cacheWriteTokens: 5_000,
         outputTokens: 3_100,
       });
-      // The cost fields keep their existing final-turn meaning in this change.
-      expect(result.usage.inputTokens).toBe(696);
+      expect(result.usage).toMatchObject({ inputTokens: 61_896, outputTokens: 3_100, estimated: true });
     } finally {
       cleanup();
     }
   }, 20_000);
+
+  it.each([false, true])("sums all billed turns, including a retry and an interrupted last turn (mixed=%p)", async (mixed) => {
+    const { cleanup } = fakePi("all-turn-cost", [
+      "#!/usr/bin/env node",
+      "const emit = (o) => console.log(JSON.stringify(o));",
+      "const turn = (usage, stopReason) => ({ role: 'assistant', content: [{ type: 'text', text: 'candidate' }], usage, stopReason });",
+      "const first = turn({ input: 40000, output: 1000, cost: { total: 0.10 } }, 'toolUse');",
+      `const second = turn({ input: 10000, output: 2000, ${mixed ? "" : "cost: { total: 0.06 }"} }, 'error');`,
+      "const last = turn({ input: 1000, output: 400, cost: { total: 0.03 } }, 'aborted');",
+      "emit({ type: 'message_end', message: first });",
+      "emit({ type: 'message_end', message: second });",
+      "emit({ type: 'agent_end', messages: [first, second] });",
+      "emit({ type: 'message_end', message: last }); process.exit(1);",
+    ]);
+    try {
+      const result = await runPi("review", { ...baseInputs, provider: "openrouter", model: "test/model",
+        costRates: "openrouter/test/model=3:5", runTimeoutSeconds: 60 },
+        undefined, false, { promptName: "all-turn-cost" });
+      expect(result.usage).toMatchObject({
+        inputTokens: 51_000, outputTokens: 3_400, estimated: mixed, source: mixed ? "override" : "provider",
+      });
+      expect(result.costUsd).toBeCloseTo(mixed ? 0.17 : 0.19, 8);
+    } finally {
+      cleanup();
+    }
+  }, 20_000);
+
+  it.each(["error", "aborted"])("marks the cost estimated when an unpriced %p turn precedes a billed turn", async (stopReason) => {
+    const { cleanup } = fakePi("unpriced-turn", [
+      "#!/usr/bin/env node",
+      "const emit = (o) => console.log(JSON.stringify(o));",
+      `const first = { role: 'assistant', content: [], stopReason: ${JSON.stringify(stopReason)} };`,
+      "const last = { role: 'assistant', content: [{ type: 'text', text: 'candidate' }], stopReason: 'stop', usage: {input: 50000, output: 1000, cost: { total: 0.13 } } };",
+      "emit({ type: 'message_end', message: first });",
+      "emit({ type: 'message_end', message: last });",
+      "emit({ type: 'agent_end', messages: [first, last] });",
+    ]);
+    try {
+      const result = await runPi("review", baseInputs, undefined, false, { promptName: "unpriced-turn" });
+      expect(result.conclusion).toBe("success");
+      expect(result.usage).toMatchObject({ inputTokens: 50000, outputTokens: 1000, estimated: true });
+      expect(result.costUsd).toBeCloseTo(0.13, 8);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("keeps the text estimate when an unpriced interruption is the only turn", async () => {
+    const { cleanup } = fakePi("unpriced-only", [
+      "#!/usr/bin/env node",
+      "const turn = { role: 'assistant', content: [{ type: 'text', text: 'partial output' }], stopReason: 'aborted' };",
+      "console.log(JSON.stringify({ type: 'message_end', message: turn }));",
+      "process.exit(1);",
+    ]);
+    try {
+      const result = await runPi("review this", baseInputs, undefined, false, { promptName: "unpriced-only" });
+      expect(result.usage).toMatchObject({ inputTokens: 3, outputTokens: 4, estimated: true });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("sums a streamed episode and a transcript-only episode without double counting", async () => {
+    const { cleanup } = fakePi("cost-episodes", [
+      "#!/usr/bin/env node",
+      "const emit = (o) => console.log(JSON.stringify(o));",
+      "const turn = (input, output, total) => ({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'candidate' }], usage: { input, output, cost: { total } } });",
+      "const first = turn(30000, 500, 0.10);",
+      "emit({ type: 'agent_start' });",
+      "emit({ type: 'message_end', message: first });",
+      "emit({ type: 'agent_end', messages: [first] });",
+      "emit({ type: 'agent_start' });",
+      "emit({ type: 'agent_end', messages: [turn(1000, 100, 0.03), turn(2000, 200, 0.05)] });",
+    ]);
+    try {
+      const result = await runPi("review", baseInputs, undefined, false, { promptName: "cost-episodes" });
+      expect(result.usage).toMatchObject({ inputTokens: 33_000, outputTokens: 800, estimated: false });
+      expect(result.costUsd).toBeCloseTo(0.18, 8);
+    } finally {
+      cleanup();
+    }
+  });
 
   it("skips all-zero usage: an errored call neither counts nor latches the first turn at 0", async () => {
     const msg = (usage: string, text: string, stop = "stop") =>
@@ -723,8 +804,8 @@ describe("runPi stream-idle watchdog", () => {
       "const emit = (o) => console.log(JSON.stringify(o));",
       "emit({ type: 'session', id: 's' });",
       "emit({ type: 'agent_end', messages: [" +
-        "{ role: 'assistant', content: [{ type: 'text', text: 'a' }], stopReason: 'toolUse', usage: { input: 30000, output: 100, cacheRead: 0, cacheWrite: 0 } }, " +
-        "{ role: 'assistant', content: [{ type: 'text', text: 'review body' }], stopReason: 'stop', usage: { input: 500, output: 900, cacheRead: 30000, cacheWrite: 0 } }" +
+        "{ role: 'assistant', content: [{ type: 'text', text: 'a' }], stopReason: 'toolUse', usage: { input: 30000, output: 100, cacheRead: 0, cacheWrite: 0, cost: { total: 0.09 } } }, " +
+        "{ role: 'assistant', content: [{ type: 'text', text: 'review body' }], stopReason: 'stop', usage: { input: 500, output: 900, cacheRead: 30000, cacheWrite: 0, cost: { total: 0.07 } } }" +
         "] }); process.exit(0);",
     ]);
     try {
@@ -738,6 +819,8 @@ describe("runPi stream-idle watchdog", () => {
         cacheWriteTokens: 0,
         outputTokens: 1_000,
       });
+      expect(result.usage).toMatchObject({ inputTokens: 30_500, outputTokens: 1_000, estimated: false });
+      expect(result.costUsd).toBeCloseTo(0.16, 8);
     } finally {
       cleanup();
     }

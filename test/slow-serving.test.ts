@@ -1,5 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { CumulativeServingRate, withIgnoredServingProviders } from "../src/slow-serving";
+import { OpenRouterGenerations } from "../src/openrouter-generation";
 import { executeLensWithRetry } from "../src/review/lens-execution";
 import { executeSynthesisWithFailover } from "../src/review/synthesis-execution";
 import { assessSerialBudget } from "../src/review/serial-budget";
@@ -137,6 +138,60 @@ describe("slow serving", () => {
 });
 
 describe("generation route evidence", () => {
+  it("retries on the same model using completed slow generations when the interrupted lookup exhausts the drain", async () => {
+    const requests: string[] = [];
+    const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (request, init) => {
+      const url = new URL(String(request));
+      const signal = init?.signal;
+      if (url.pathname === "/api/v1/providers") {
+        requests.push("directory");
+        expect(signal?.aborted).toBe(false);
+        return Response.json({ data: [{ name: "Cohere", slug: "cohere" }] });
+      }
+      const id = url.searchParams.get("id")!;
+      requests.push(id);
+      if (id === "interrupted") {
+        return new Promise<Response>((_, reject) => {
+          if (!signal || signal.aborted) {
+            reject(signal?.reason);
+            return;
+          }
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
+      return Response.json({ data: {
+        provider_name: "Cohere", native_tokens_completion: 46, generation_time: 1000,
+      } });
+    });
+    try {
+      const calls: unknown[] = [];
+      const result = await executeLensWithRetry({
+        job: { lens: { id: "audit", title: "Audit", focus: "Audit" }, model, role: "validator-review" },
+        roster: [fallback],
+        deps: {
+          runAttempt: async (job, _, overrides) => {
+            calls.push([job.model, overrides?.ignoreServingProviders]);
+            if (calls.length === 2) return { ...slow(), conclusion: "success", failureClass: undefined };
+            const generations = new OpenRouterGenerations("fixture-key");
+            for (const responseId of ["finished-1", "finished-2"]) {
+              generations.observe({ provider: "openrouter", responseId }, true, 46);
+            }
+            generations.observe({ provider: "openrouter", responseId: "interrupted" });
+            const proof = await generations.settle("interrupted", ["finished-1", "finished-2", "interrupted"], []);
+            expect(proof.generationRouting?.generations.map((row) => row.provider)).toEqual(["Cohere", "Cohere", null]);
+            return { ...slow(), slowServingProviders: proof.slowServingProviders };
+          },
+        },
+      });
+      expect(requests.slice(0, 3)).toEqual(["finished-1", "finished-2", "interrupted"]);
+      expect(requests.at(-1)).toBe("directory");
+      expect(calls).toEqual([[model, undefined], [model, ["cohere"]]]);
+      expect(result.lensResult.conclusion).toBe("success");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  }, 20_000);
+
   it("records every ID once with bounded, null-safe provider latency statistics", async () => {
     const { GENERATION_NOT_REPORTED, summarizeGenerationRouting, slowProviderNames, providerIgnoreSlugs } =
       await import("../src/openrouter-generation");

@@ -848,7 +848,8 @@ async function run(): Promise<void> {
         lensId: job.lens.id,
         modelLabel: activeJob.model.label,
         conclusion: lensResult.conclusion,
-        slowServingFailed: lensResult.conclusion === "failure" && attempts[0]?.failureClass === "slow_serving",
+        slowServingFailed: lensResult.conclusion === "failure" &&
+          attempts.some((attempt) => attempt.failureClass === "slow_serving"),
       })),
       configuredMaxDegradedLenses: inputs.maxDegradedLenses,
     });

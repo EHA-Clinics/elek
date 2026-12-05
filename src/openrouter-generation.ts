@@ -359,6 +359,7 @@ export function slowProviderNames(
 interface TrackedGeneration {
   responseId: string;
   timestamp: string;
+  completed: boolean;
   outputTokens?: number;
   record?: OpenRouterGenerationRecord;
 }
@@ -379,10 +380,11 @@ export class OpenRouterGenerations {
     const id = subject.responseId;
     let tracked = this.generations.get(id);
     if (!tracked) {
-      tracked = { responseId: id, timestamp: new Date().toISOString() };
+      tracked = { responseId: id, timestamp: new Date().toISOString(), completed: false };
       this.generations.set(id, tracked);
     }
     if (completed) {
+      tracked.completed = true;
       tracked.outputTokens ??= outputTokens;
       this.enqueue(tracked);
     }
@@ -420,37 +422,42 @@ export class OpenRouterGenerations {
     slowServingProviders?: string[];
   }> {
     if (!this.generations.size) return {};
-    for (const id of [lastId, ...slowIds]) {
-      const tracked = id ? this.generations.get(id) : undefined;
-      if (tracked) this.enqueue(tracked);
+    // Completed generations are already being looked up or waiting in the queue.
+    // Prioritize the ones that can substantiate the slow measurement before
+    // scheduling any interrupted generation, whose record can lag the drain.
+    const slow = new Set(slowIds);
+    this.pending.sort((a, b) => Number(slow.has(b.responseId)) - Number(slow.has(a.responseId)));
+    for (const tracked of this.generations.values()) {
+      if (!tracked.completed) this.enqueue(tracked);
     }
-    for (const tracked of this.generations.values()) this.enqueue(tracked);
 
     const budget = setTimeout(() => { this.abort.abort(); this.drained?.(); }, 12_000);
     try {
       if (this.active || this.pending.length) await new Promise<void>((resolve) => { this.drained = resolve; });
-      const generations = Array.from(this.generations.values(), ({ responseId, timestamp, outputTokens, record }) => ({
-        responseId,
-        timestamp,
-        provider: record?.servingProvider ?? null,
-        outputTokens: record?.nativeTokensCompletion ?? outputTokens ?? null,
-        latencyMs: record?.latencyMs ?? null,
-      }));
-      const last = lastId && this.generations.has(lastId)
-        ? this.generations.get(lastId)?.record ?? GENERATION_NOT_REPORTED
-        : undefined;
-      const provedNames = slowProviderNames(slowIds.map((id) => this.generations.get(id)?.record));
-      const slugs = this.abort.signal.aborted ? [] : await providerIgnoreSlugs(provedNames, this.abort.signal);
-      const ignore = Array.isArray(previousIgnore) ? previousIgnore : [];
-      const additions = slugs.filter((slug) => !ignore.some((name) => typeof name === "string" && name.toLowerCase() === slug));
-      return {
-        ...(last && this.apiKey ? { last } : {}),
-        generationRouting: summarizeGenerationRouting(generations),
-        ...(additions.length ? { slowServingProviders: additions } : {}),
-      };
     } finally {
       clearTimeout(budget);
       this.abort.abort();
     }
+    const generations = Array.from(this.generations.values(), ({ responseId, timestamp, outputTokens, record }) => ({
+      responseId,
+      timestamp,
+      provider: record?.servingProvider ?? null,
+      outputTokens: record?.nativeTokensCompletion ?? outputTokens ?? null,
+      latencyMs: record?.latencyMs ?? null,
+    }));
+    const last = lastId && this.generations.has(lastId)
+      ? this.generations.get(lastId)?.record ?? GENERATION_NOT_REPORTED
+      : undefined;
+    const provedNames = slowProviderNames(slowIds.map((id) => this.generations.get(id)?.record));
+    // An interrupted lookup can spend the entire drain without invalidating the
+    // records that already arrived. The directory gets its own bounded lookup.
+    const slugs = await providerIgnoreSlugs(provedNames, AbortSignal.timeout(5_000));
+    const ignore = Array.isArray(previousIgnore) ? previousIgnore : [];
+    const additions = slugs.filter((slug) => !ignore.some((name) => typeof name === "string" && name.toLowerCase() === slug));
+    return {
+      ...(last && this.apiKey ? { last } : {}),
+      generationRouting: summarizeGenerationRouting(generations),
+      ...(additions.length ? { slowServingProviders: additions } : {}),
+    };
   }
 }

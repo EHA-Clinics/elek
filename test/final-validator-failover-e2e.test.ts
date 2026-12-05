@@ -287,6 +287,23 @@ const lensCounts = (run: HarnessRun) =>
  * failed synthesis afterwards cannot erase it.
  */
 describe("findings counts in the review summary (EHAC-3675 groundwork)", () => {
+  it("breaches the council when a retry after provider_transient ends slow_serving", () => {
+    const run = runOrchestrator({
+      synthesis: [{}],
+      inputs: { REVIEW_MODELS: `${GLM},${PRO}` },
+      lenses: {
+        "lens-risk": { conclusion: "failure", failureClass: "provider_transient" },
+        "lens-risk-retry": { conclusion: "failure", failureClass: "slow_serving" },
+      },
+    });
+
+    expect(run.summary.attempts.filter((attempt) => attempt.lensId === "risk")
+      .map((attempt) => attempt.failureClass)).toEqual(["provider_transient", "slow_serving"]);
+    expect(run.summary.review.terminalReason).toBe("council_policy_breached");
+    expect(run.exitCode).not.toBe(0);
+    expect(run.calls.every((call) => call.promptName.startsWith("lens-"))).toBe(true);
+  });
+
   it("a BREACHED council still records each finished lens's findings count", () => {
     // eha_care #4866 run 39234890907: the advisor hit max_turns after the lenses succeeded.
     const run = runOrchestrator({

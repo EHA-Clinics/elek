@@ -19,6 +19,7 @@ import type { ReviewAttemptMetric } from "./summary.js";
 export interface SynthesisAttemptOverrides {
   /** The failover's wall clock, from the live job clock. Absent: the validator budget. */
   runTimeoutSeconds?: number;
+  ignoreServingProviders?: string[];
 }
 
 export interface SynthesisExecutionDeps {
@@ -69,6 +70,9 @@ function attemptMetric(params: {
     assignedModel: params.assigned.label,
     actualModel: result.usage.modelLabel || params.used.label,
     ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+    ...(result.generationRouting ? { generationRouting: result.generationRouting } : {}),
+    ...(result.servingCheckpoints ? { servingCheckpoints: result.servingCheckpoints } : {}),
+    ...(result.slowServingProviders ? { slowServingProviders: result.slowServingProviders } : {}),
     failover: params.failover,
     conclusion: result.conclusion,
     ...(result.failureClass ? { failureClass: result.failureClass } : {}),
@@ -114,13 +118,16 @@ export async function executeSynthesisWithFailover(params: {
   attemptMetrics.push(attemptMetric({ assigned: validator, used: validator, attempt: 1, failover: false, result }));
 
   // Unconfigured: exactly the single attempt and the silence of the code before EHAC-3622.
-  if (!params.validatorFailoverModel || result.conclusion !== "failure") {
+  if (result.conclusion !== "failure" ||
+      (!params.validatorFailoverModel && result.failureClass !== "slow_serving")) {
     return { activeModel: validator, result, attempts, attemptMetrics, retried: false, failoverUsed: false };
   }
 
   const decision = resolveSynthesisRetry({
     conclusion: result.conclusion,
     failureClass: result.failureClass,
+    slowServingProviders: result.slowServingProviders,
+    firstAttemptSeconds: result.durationSeconds,
     attemptsSoFar: attempts.length,
     assignedModel: validator,
     validatorFailoverModel: params.validatorFailoverModel,
@@ -137,24 +144,30 @@ export async function executeSynthesisWithFailover(params: {
   warn(`${failed} — ${decision.reason}`);
   deps.beforeRetry?.();
   const overrides: SynthesisAttemptOverrides | undefined =
-    decision.runTimeoutSeconds !== undefined ? { runTimeoutSeconds: decision.runTimeoutSeconds } : undefined;
-  result = await deps.runAttempt(activeModel, "prompt-failover", overrides);
+    decision.runTimeoutSeconds !== undefined || decision.ignoreServingProviders
+      ? {
+          ...(decision.runTimeoutSeconds !== undefined ? { runTimeoutSeconds: decision.runTimeoutSeconds } : {}),
+          ...(decision.ignoreServingProviders ? { ignoreServingProviders: decision.ignoreServingProviders } : {}),
+        }
+      : undefined;
+  result = await deps.runAttempt(activeModel, decision.failover ? "prompt-failover" : "prompt-retry", overrides);
   attempts.push(result);
   attemptMetrics.push(
     attemptMetric({
       assigned: validator,
       used: activeModel,
       attempt: 2,
-      failover: true,
+      failover: decision.failover,
       result,
       runTimeoutSeconds: overrides?.runTimeoutSeconds,
     }),
   );
+  const kind = decision.failover ? "failover" : "retry";
   log(
     result.conclusion === "success"
-      ? `[validator] failover synthesis succeeded on ${activeModel.label}`
-      : `[validator] failover synthesis also failed on ${activeModel.label} ` +
+      ? `[validator] ${kind} synthesis succeeded on ${activeModel.label}`
+      : `[validator] ${kind} synthesis also failed on ${activeModel.label} ` +
           `(class=${result.failureClass ?? "unclassified"})`,
   );
-  return { activeModel, result, attempts, attemptMetrics, retried: true, failoverUsed: true };
+  return { activeModel, result, attempts, attemptMetrics, retried: true, failoverUsed: decision.failover };
 }

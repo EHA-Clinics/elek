@@ -138,7 +138,7 @@ describe("writeRoutingConfig", () => {
     const tmp = mkdtempSync(join(tmpdir(), "elek-routing-"));
     try {
       const dir = writeRoutingConfig(tmp, "deepseek/deepseek-v4-pro", { allow_fallbacks: true });
-      expect(dir).toBe(join(tmp, "pi-agent", "deepseek-deepseek-v4-pro"));
+      expect(dir?.startsWith(join(tmp, "pi-agent", "deepseek-deepseek-v4-pro-"))).toBe(true);
       const doc = JSON.parse(readFileSync(join(dir!, "models.json"), "utf-8"));
       expect(
         doc.providers.openrouter.modelOverrides["deepseek/deepseek-v4-pro"].compat.openRouterRouting,
@@ -155,7 +155,7 @@ describe("writeRoutingConfig", () => {
     writeFileSync(join(existing, "models.json"), '{"providers":{"anthropic":{"baseUrl":"x"}}}', "utf-8");
     try {
       const dir = writeRoutingConfig(tmp, "m", { allow_fallbacks: true }, existing);
-      expect(dir).toBe(join(tmp, "pi-agent", "m"));
+      expect(dir?.startsWith(join(tmp, "pi-agent", "m-"))).toBe(true);
       // Their file is untouched.
       expect(JSON.parse(readFileSync(join(existing, "models.json"), "utf-8"))).toEqual({
         providers: { anthropic: { baseUrl: "x" } },
@@ -198,6 +198,22 @@ describe("writeRoutingConfig", () => {
         expect(Object.keys(overrides)).toEqual([m]);
         expect(overrides[m].compat.openRouterRouting).toEqual(prefs);
       }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates concurrent same-model attempts with different ignore lists", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "elek-routing-"));
+    try {
+      const model = "deepseek/deepseek-v4-pro";
+      const initial = writeRoutingConfig(tmp, model, { ignore: ["digitalocean"] })!;
+      const retry = writeRoutingConfig(tmp, model, { ignore: ["digitalocean", "cohere"] })!;
+      expect(initial).not.toBe(retry);
+      const ignoreAt = (dir: string) => JSON.parse(readFileSync(join(dir, "models.json"), "utf8"))
+        .providers.openrouter.modelOverrides[model].compat.openRouterRouting.ignore;
+      expect(ignoreAt(initial)).toEqual(["digitalocean"]);
+      expect(ignoreAt(retry)).toEqual(["digitalocean", "cohere"]);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

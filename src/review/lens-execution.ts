@@ -21,6 +21,7 @@ import type { ReviewAttemptMetric, ReviewRunRole } from "./summary.js";
 export interface LensAttemptOverrides {
   /** A shorter wall clock for a `timeout` retry (ruling 4). Absent: the role's normal budget. */
   runTimeoutSeconds?: number;
+  ignoreServingProviders?: string[];
 }
 
 export interface LensExecutionDeps {
@@ -76,6 +77,9 @@ function attemptMetric(params: {
     failover: params.failover,
     conclusion: result.conclusion,
     ...(result.reasoning ? { reasoning: result.reasoning } : {}),
+    ...(result.generationRouting ? { generationRouting: result.generationRouting } : {}),
+    ...(result.servingCheckpoints ? { servingCheckpoints: result.servingCheckpoints } : {}),
+    ...(result.slowServingProviders ? { slowServingProviders: result.slowServingProviders } : {}),
     ...(result.failureClass ? { failureClass: result.failureClass } : {}),
     ...(result.providerHttpStatus !== undefined
       ? { providerHttpStatus: result.providerHttpStatus }
@@ -171,6 +175,7 @@ export async function executeLensWithRetry(params: {
     role: job.role,
     conclusion: lensResult.conclusion,
     failureClass: lensResult.failureClass,
+    slowServingProviders: lensResult.slowServingProviders,
     attemptsSoFar: attempts.length,
     assignedModel: job.model,
     roster,
@@ -198,7 +203,12 @@ export async function executeLensWithRetry(params: {
       `[${job.lens.id}] attempt 1 failed (class=${lensResult.failureClass ?? "unclassified"}) — ${decision.reason}`,
     );
     const overrides: LensAttemptOverrides | undefined =
-      decision.runTimeoutSeconds !== undefined ? { runTimeoutSeconds: decision.runTimeoutSeconds } : undefined;
+      decision.runTimeoutSeconds !== undefined || decision.ignoreServingProviders
+      ? {
+          ...(decision.runTimeoutSeconds !== undefined ? { runTimeoutSeconds: decision.runTimeoutSeconds } : {}),
+          ...(decision.ignoreServingProviders ? { ignoreServingProviders: decision.ignoreServingProviders } : {}),
+        }
+      : undefined;
     const retryResult = applyToolAccessVerdict(await deps.runAttempt(activeJob, `lens-${job.lens.id}-retry`, overrides));
     record(retryResult, activeJob, decision.failover, overrides?.runTimeoutSeconds);
     log(

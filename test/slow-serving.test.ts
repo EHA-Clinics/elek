@@ -1,0 +1,151 @@
+import { describe, expect, it } from "bun:test";
+import { CumulativeServingRate, withIgnoredServingProviders } from "../src/slow-serving";
+import { executeLensWithRetry } from "../src/review/lens-execution";
+import { executeSynthesisWithFailover } from "../src/review/synthesis-execution";
+import { assessSerialBudget } from "../src/review/serial-budget";
+import { evaluateCouncilPolicy } from "../src/review/council-policy";
+import type { PiRunResult } from "../src/types";
+
+const model = { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017", label: "audit" };
+const fallback = { provider: "openrouter", model: "z-ai/glm-5.3", label: "fallback" };
+const slow = (provider = "cohere"): PiRunResult => ({
+  conclusion: "failure", output: "slow", durationSeconds: 300, turnsUsed: 5,
+  providerRetries: 0, costUsd: 0,
+  usage: { inputTokens: 10, outputTokens: 6000, estimated: false, modelLabel: model.label, source: "provider" },
+  failureClass: "slow_serving",
+  slowServingProviders: [provider],
+});
+
+describe("slow serving", () => {
+  function replay(rate: (second: number) => number, finalSecond: number) {
+    const window = new CumulativeServingRate(0);
+    let first: number | undefined;
+    for (let t = 1; t <= finalSecond; t++) {
+      window.delta("generation", rate(t) * 4);
+      if (window.measure(t * 1000)?.slow) first ??= t;
+    }
+    return first;
+  }
+
+  it.each([23, 46, 55])("ends continuous %d tok/s at 300 s", rate => {
+    expect(replay(() => rate, 600)).toBe(300);
+  });
+
+  it.each([60, 84, 100])("leaves long-running %d tok/s alone", rate => {
+    expect(replay(() => rate, 900)).toBeUndefined();
+  });
+
+  it("keeps the cumulative first 200 seconds in the 300-second rate", () => {
+    expect(replay(t => t <= 200 ? 30 : 150, 300)).toBeUndefined();
+    expect(replay(t => t <= 240 ? 20 : 100, 300)).toBe(300);
+  });
+
+  it("checks a slow second half at 600 s without rechecking every delta", () => {
+    expect(replay(t => t <= 300 ? 84 : 20, 900)).toBe(600);
+  });
+
+  it("uses native token counts for complete turns, with bytes only for a pending turn", () => {
+    const window = new CumulativeServingRate(0);
+    window.delta("finished", 24_000);
+    window.finish("finished", 24_000);
+    window.delta("inflight", 4);
+    expect(window.measure(300_000)).toMatchObject({ slow: false, estimated: true,
+      checkpointSeconds: 300, tokensPerSecond: 24_001 / 300 });
+  });
+
+  it("retries the advisor on its exact model once and a second slow attempt remains failed", async () => {
+    const calls: unknown[] = [];
+    const result = await executeLensWithRetry({
+      job: { lens: { id: "audit", title: "Audit", focus: "Audit" }, model, role: "validator-review" },
+      roster: [fallback],
+      validatorReviewFailoverModel: fallback,
+      deps: {
+        runAttempt: async (job, _, overrides) => {
+          calls.push([job.model, overrides?.ignoreServingProviders]);
+          return slow(calls.length === 1 ? "cohere" : "deepinfra");
+        },
+      },
+    });
+    expect(calls).toEqual([[model, undefined], [model, ["cohere"]]]);
+    expect(result.lensResult.conclusion).toBe("failure");
+    expect(result.failoverUsed).toBe(false);
+    expect(result.attemptMetrics.map((row) => row.failureClass)).toEqual(["slow_serving", "slow_serving"]);
+  });
+
+  it("preserves unrelated preferences and the first attempt's ignore list", () => {
+    const original = { ignore: ["digitalocean", "cohere"], sort: "throughput", data_collection: "deny" };
+    expect(withIgnoredServingProviders(original, ["cohere", "deepinfra"])).toEqual({
+      ...original, ignore: ["digitalocean", "cohere", "deepinfra"],
+    });
+    expect(original.ignore).toEqual(["digitalocean", "cohere"]);
+  });
+
+  it("breaches the council after exhausted slow serving, even within reviewer tolerance", () => {
+    const runs = [
+      { role: "reviewer", lensId: "risk", conclusion: "failure" as const, slowServingFailed: true },
+      { role: "reviewer", lensId: "design", conclusion: "success" as const },
+      { role: "validator-review", lensId: "audit", conclusion: "success" as const },
+    ];
+    expect(evaluateCouncilPolicy({ runs, configuredMaxDegradedLenses: 1 }).status).toBe("breached");
+    expect(evaluateCouncilPolicy({
+      runs: runs.map((run) => ({ ...run, slowServingFailed: false })),
+      configuredMaxDegradedLenses: 1,
+    }).status).toBe("degraded");
+  });
+
+  it("retains the 65-minute serial admission guard for reviewer and validator roles", () => {
+    const policy = { runTimeoutSeconds: 900, validatorRunTimeoutSeconds: 1200 };
+    expect(assessSerialBudget({ ...policy, jobTimeoutMinutes: 65 }).message).toContain("3637");
+    expect(assessSerialBudget({ ...policy, jobTimeoutMinutes: 65 }).outcome).toBe("pass");
+    expect(assessSerialBudget({ ...policy, jobTimeoutMinutes: 60 }).outcome).toBe("fail");
+  });
+
+  it("can retry synthesis on its exact model without spending a second full validator allocation", async () => {
+    const calls: unknown[] = [];
+    const result = await executeSynthesisWithFailover({
+      validator: model,
+      deps: {
+        runAttempt: async (used, _, overrides) => {
+          calls.push([used, overrides]);
+          return slow();
+        },
+        retryBudget: () => ({ validatorSeconds: 1200, jobTimeoutMinutes: 65, elapsedSeconds: 2700, jobElapsedSeconds: 2737 }),
+      },
+    });
+    expect(calls).toEqual([[model, undefined], [model, { ignoreServingProviders: ["cohere"], runTimeoutSeconds: 900 }]]);
+    expect(result.failoverUsed).toBe(false);
+    expect(result.result.conclusion).toBe("failure");
+  });
+});
+
+describe("generation route evidence", () => {
+  it("records every ID once with bounded, null-safe provider latency statistics", async () => {
+    const { GENERATION_NOT_REPORTED, summarizeGenerationRouting, slowProviderNames, providerIgnoreSlugs } =
+      await import("../src/openrouter-generation");
+    const item = (responseId: string, provider: string | null, latencyMs: number | null) =>
+      ({ responseId, provider, latencyMs, timestamp: "2026-12-05T00:00:00.000Z", outputTokens: 12 });
+    const generations = [item("gen-1", "DeepInfra", 10), item("gen-2", "DeepInfra", 20),
+      item("gen-3", "Cohere", 30), item("gen-4", null, null)];
+    expect(summarizeGenerationRouting(generations)).toEqual({
+      generations,
+      providers: [
+        { provider: "DeepInfra", count: 2, latencyMedianMs: 15, latencyMaxMs: 20 },
+        { provider: "Cohere", count: 1, latencyMedianMs: 30, latencyMaxMs: 30 },
+        { provider: null, count: 1, latencyMedianMs: null, latencyMaxMs: null },
+      ],
+    });
+    const slow = { ...GENERATION_NOT_REPORTED, servingProvider: "Cohere", generationTimeMs: 1000, nativeTokensCompletion: 20 };
+    const fast = { ...slow, servingProvider: "DeepInfra", nativeTokensCompletion: 100 };
+    expect(slowProviderNames([undefined, slow, fast])).toEqual(["Cohere"]);
+    expect(slowProviderNames([undefined, fast])).toEqual([]);
+    expect(slowProviderNames([slow, slow])).toEqual(["Cohere"]);
+    const response = (rows: unknown[]) => (async () => Response.json({ data: rows })) as typeof fetch;
+    const signal = new AbortController().signal;
+    expect(await providerIgnoreSlugs(["Cohere"], signal, response([
+      { name: "Cohere", slug: "cohere" }, { name: "DeepInfra", slug: "deepinfra" },
+    ]))).toEqual(["cohere"]);
+    expect(await providerIgnoreSlugs(["Cohere"], signal, response([
+      { name: "Cohere", slug: "cohere" }, { name: "Cohere", slug: "other" },
+    ]))).toEqual([]);
+  });
+});

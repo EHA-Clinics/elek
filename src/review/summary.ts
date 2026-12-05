@@ -66,6 +66,8 @@ export interface ReviewRunMetric {
    * different endpoints report different values.
    */
   servingProvider?: string | null;
+  generationRouting?: PiRunResult["generationRouting"];
+  servingCheckpoints?: PiRunResult["servingCheckpoints"];
   /**
    * Always `null`. Quantization is not a field of OpenRouter's generation endpoint —
    * confirmed against the live endpoint. It can be CONSTRAINED request-side via
@@ -94,6 +96,9 @@ export interface ReviewRunMetric {
  * or why it was attempted.
  */
 export interface ReviewAttemptMetric {
+  generationRouting?: PiRunResult["generationRouting"];
+  servingCheckpoints?: PiRunResult["servingCheckpoints"];
+  slowServingProviders?: string[];
   reasoning?: PiRunResult["reasoning"];
   lensId: string;
   lensTitle?: string;
@@ -241,6 +246,8 @@ export function metricFromPiRun(
     // `version: 1` does not move. Tested `!== undefined`, not truthiness — a real
     // `null` (looked up, not reported) and a real `0` reasoning-token count must both
     // survive into the record, and a truthiness test would silently drop them.
+    ...(result.generationRouting ? { generationRouting: result.generationRouting } : {}),
+    ...(result.servingCheckpoints ? { servingCheckpoints: result.servingCheckpoints } : {}),
     ...(result.servingProvider !== undefined ? { servingProvider: result.servingProvider } : {}),
     ...(result.quantization !== undefined ? { quantization: result.quantization } : {}),
     ...(result.nativeTokensReasoning !== undefined

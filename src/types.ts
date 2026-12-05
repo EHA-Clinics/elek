@@ -224,6 +224,7 @@ export type PiFailureClass =
   | "stall"
   | "runaway"
   | "timeout"
+  | "slow_serving"
   | "tool_access"
   | "max_turns"
   | "invalid_output"
@@ -234,7 +235,7 @@ export type PiFailureClass =
   | "unknown";
 
 /** The subset of PiFailureClass that elek itself causes by killing the child. */
-export type PiTerminationReason = "stall" | "runaway" | "timeout" | "max_turns";
+export type PiTerminationReason = "stall" | "runaway" | "timeout" | "max_turns" | "slow_serving";
 
 /**
  * Stream telemetry for one physical pi attempt.
@@ -288,6 +289,10 @@ export interface PromptUsageTelemetry {
 }
 
 export interface PiRunResult extends PiStreamTelemetry {
+  generationRouting?: import("./openrouter-generation.js").GenerationRouting;
+  servingCheckpoints?: import("./slow-serving.js").ServingCheckpoint[];
+  /** OpenRouter slugs proven to have served the slow window. */
+  slowServingProviders?: string[];
   /** Request controls observed by the configured Pi extension, never raw reasoning. */
   reasoning?: ReasoningTelemetry;
   conclusion: "success" | "failure";

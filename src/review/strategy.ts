@@ -86,8 +86,8 @@ export const MAX_LENS_ATTEMPTS = 2;
  * theory that the model was fine and the next request would succeed; DL-20261023-405
  * removes that, because a same-model retry cannot change an endpoint-bound outcome
  * and a second identical request is exactly the repetition the stall evidence warned
- * about. Every retry now moves to a distinct model; a roster with no distinct
- * alternative fails closed rather than re-asking the same endpoint.
+ * about. Those failures move to a distinct model. The exception is slow serving:
+ * it keeps the same model and changes the endpoint set with a verified ignore list.
  *
  * `provider_unavailable` (HTTP 404) moves to a distinct model: the status says THIS model is
  * not reachable for this account — a guardrail denial or an empty endpoint pool — which is
@@ -128,6 +128,7 @@ export const FAILURE_RETRY_POLICY: Readonly<
   runaway: { retry: true, target: "next-distinct-model" },
   tool_access: { retry: true, target: "next-distinct-model" },
   timeout: { retry: true, target: "next-distinct-model" },
+  slow_serving: { retry: true, target: "same-model" },
   max_turns: { retry: true, target: "next-distinct-model" },
   invalid_output: { retry: true, target: "next-distinct-model" },
   provider_transient: { retry: true, target: "next-distinct-model" },
@@ -211,6 +212,7 @@ export interface LensRetryDecision {
    * Absent means the retry keeps the role's normal budget.
    */
   runTimeoutSeconds?: number;
+  ignoreServingProviders?: string[];
 }
 
 /**
@@ -244,6 +246,22 @@ export interface LensRetryDecision {
  * property of the (model, prompt) pair. With no pinned model `max_turns` stays
  * blocking, and `timeout` and `stall` still never retry on this lane.
  */
+function slowServingRetry(model: ModelSpec, attempts: number, providers: string[] | undefined): LensRetryDecision {
+  if (attempts >= MAX_LENS_ATTEMPTS) {
+    return { retry: false, failover: false, reason: "the slow-serving retry budget is exhausted" };
+  }
+  if (!providers?.length) {
+    return { retry: false, failover: false, reason: "no serving provider could be proved for the slow window" };
+  }
+  return {
+    retry: true,
+    model,
+    failover: false,
+    ignoreServingProviders: providers,
+    reason: `slow serving retries once on the same model, ignoring ${providers.join(", ")}`,
+  };
+}
+
 export function resolveLensRetry(params: {
   role?: ReviewJob["role"];
   conclusion: "success" | "failure";
@@ -258,11 +276,16 @@ export function resolveLensRetry(params: {
    * `timeout` retry; absent means no retry budget can be proven, so none happens.
    */
   timeoutBudget?: TimeoutRetryBudgetInput;
+  slowServingProviders?: string[];
 }): LensRetryDecision {
   const no = (reason: string): LensRetryDecision => ({ retry: false, failover: false, reason });
 
   if (params.conclusion !== "failure") return no("the attempt succeeded");
   const failureClass: PiFailureClass = params.failureClass ?? "unknown";
+
+  if (failureClass === "slow_serving") {
+    return slowServingRetry(params.assignedModel, params.attemptsSoFar, params.slowServingProviders);
+  }
 
   const pinned = params.validatorReviewFailoverModel;
   if (params.role === "validator-review" && VALIDATOR_REVIEW_PINNED_FAILOVER_CLASSES.includes(failureClass) && pinned) {
@@ -433,10 +456,21 @@ export function resolveSynthesisRetry(params: {
   validatorFailoverModel?: ModelSpec;
   /** The job's wall-clock state when the attempt ended. Absent means no budget can be proven. */
   budget?: SynthesisRetryBudgetInput;
+  slowServingProviders?: string[];
+  firstAttemptSeconds?: number;
 }): LensRetryDecision {
   const no = (reason: string): LensRetryDecision => ({ retry: false, failover: false, reason });
 
   if (params.conclusion !== "failure") return no("the attempt succeeded");
+  if (params.failureClass === "slow_serving") {
+    const decision = slowServingRetry(params.assignedModel, params.attemptsSoFar, params.slowServingProviders);
+    if (!decision.retry) return decision;
+    const available = params.budget ? resolveSynthesisRetrySeconds(params.budget) : undefined;
+    const withinRole = Math.floor((params.budget?.validatorSeconds ?? 0) - (params.firstAttemptSeconds ?? Infinity));
+    const seconds = Math.min(available ?? 0, withinRole);
+    if (seconds < SYNTHESIS_RETRY_MIN_SECONDS) return no("the live job and validator budgets cannot cover a slow-serving retry");
+    return { ...decision, runTimeoutSeconds: seconds };
+  }
   const pinned = params.validatorFailoverModel;
   if (!pinned) return no("validator_failover_model is unset; the final synthesis is a single attempt");
   if (params.attemptsSoFar >= MAX_LENS_ATTEMPTS) {

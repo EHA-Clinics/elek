@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -349,6 +349,57 @@ function fakePi(prefix: string, lines: string[]): { dir: string; cleanup: () => 
   return { dir, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
+function accelerateServingCheckpoints() {
+  const originalTimeout = globalThis.setTimeout;
+  let elapsed = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => elapsed);
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
+    if (delay === 300_000 || delay === 600_000)
+      return originalTimeout(() => {
+        elapsed = delay;
+        callback(...args);
+      }, delay === 300_000 ? 250 : 500);
+    return originalTimeout(callback, delay, ...args);
+  });
+  return () => {
+    timer.mockRestore();
+    clock.mockRestore();
+  };
+}
+
+it("samples the cumulative first checkpoint even after a tool call", async () => {
+  const fixture = fakePi("first-serving-checkpoint", [
+    "#!/usr/bin/env node",
+    "const emit = (event) => console.log(JSON.stringify(event));",
+    "emit({ type: 'session', id: 'checkpoint-1' });",
+    "emit({ type: 'tool_execution_start', toolName: 'read' });",
+    "emit({ type: 'message_end', message: { role: 'assistant', provider: 'openrouter', responseId: 'gen-slow', content: [], usage: { output: 13800 } } });",
+    "setInterval(() => {}, 1000);",
+  ]);
+  const nativeKey = process.env.OPENROUTER_API_KEY;
+  delete process.env.OPENROUTER_API_KEY;
+  const restoreClock = accelerateServingCheckpoints();
+  try {
+    const result = await runPi("fixture", {
+      ...baseInputs, provider: "openrouter", model: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+      runTimeoutSeconds: 3,
+    });
+    expect(result.conclusion).toBe("failure");
+    expect(result.failureClass).toBe("slow_serving");
+    expect(result.servingCheckpoints).toEqual([{
+      checkpointSeconds: 300, elapsedSeconds: 300, tokensPerSecond: 46,
+      estimated: false, slow: true,
+    }]);
+    expect(result.generationRouting?.generations).toMatchObject([
+      { responseId: "gen-slow", outputTokens: 13800, latencyMs: null, provider: null },
+    ]);
+  } finally {
+    restoreClock();
+    if (nativeKey !== undefined) process.env.OPENROUTER_API_KEY = nativeKey;
+    fixture.cleanup();
+  }
+});
+
 const okAssistant =
   "{ type: 'agent_end', messages: [{ role: 'assistant', content: [{ type: 'text', text: 'review body' }], stopReason: 'stop' }] }";
 
@@ -639,6 +690,48 @@ describe("runPi stream-idle watchdog", () => {
       cleanup();
     }
   }, 20_000);
+
+  it("terminates an active OpenRouter stream as slow_serving and retains seen generation IDs", async () => {
+    const { cleanup } = fakePi("slow-serving", [
+      "#!/usr/bin/env node",
+      "const emit = (o) => console.log(JSON.stringify(o));",
+      "for (let i = 0; i < 300; i++) {",
+      " const partial = { role: 'assistant', provider: 'openrouter', responseId: 'gen-active' };",
+      " emit({ type: 'message_update', assistantMessageEvent: {type: 'text_delta', partial, delta: 'x'.repeat(80)} });",
+      "}",
+      "setInterval(() => {}, 500);",
+    ]);
+    const oldKey = process.env.OPENROUTER_API_KEY;
+    process.env.OPENROUTER_API_KEY = "fixture-only";
+    const restoreClock = accelerateServingCheckpoints();
+    const mockFetch = spyOn(globalThis, "fetch").mockImplementation((async (url: string) => {
+      return url.endsWith("/providers")
+        ? Response.json({ data: [{ name: "Cohere", slug: "cohere" }] })
+        : Response.json({ data: { provider_name: "Cohere", latency: 22 } });
+    }) as typeof fetch);
+    try {
+      const result = await runPi("review", { ...baseInputs, provider: "openrouter", model: "test/model", runTimeoutSeconds: 3 },
+        undefined, false, { promptName: "slow-serving" });
+      expect(result.conclusion).toBe("failure");
+      expect(result.failureClass).toBe("slow_serving");
+      expect(result.terminationReason).toBe("slow_serving");
+      expect(result.slowServingProviders).toEqual(["cohere"]);
+      expect(result.generationRouting?.generations).toEqual([{
+        responseId: "gen-active", provider: "Cohere", latencyMs: 22,
+        timestamp: expect.any(String), outputTokens: null,
+      }]);
+      expect(result.servingCheckpoints).toEqual([{
+        checkpointSeconds: 300, elapsedSeconds: 300, tokensPerSecond: 20, estimated: true, slow: true,
+      }]);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    } finally {
+      restoreClock();
+      mockFetch.mockRestore();
+      if (oldKey === undefined) delete process.env.OPENROUTER_API_KEY;
+      else process.env.OPENROUTER_API_KEY = oldKey;
+      cleanup();
+    }
+  }, 10_000);
 
   it("sums prompt usage, cache included, over every assistant turn", async () => {
     // eha_care #5129 (council run 40613682758): the record reported 696 and 3,056

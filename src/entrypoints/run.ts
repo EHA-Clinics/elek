@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { withIgnoredServingProviders } from "../slow-serving.js";
 /**
  * elek — Model-agnostic AI code review for GitHub.
  * Sift through PRs and issues with pi coding agent.
@@ -731,6 +732,9 @@ async function run(): Promise<void> {
 
     const lensInputsFor = (job: ReviewJob, overrides?: LensAttemptOverrides) => ({
       ...piInputs,
+      ...(overrides?.ignoreServingProviders ? {
+        openRouterProviderPreferences: withIgnoredServingProviders(piInputs.openRouterProviderPreferences, overrides.ignoreServingProviders),
+      } : {}),
       provider: job.model.provider,
       model: job.model.model,
       thinking: job.role === "validator-review"
@@ -839,11 +843,12 @@ async function run(): Promise<void> {
     // blocked the pull request. `failedRequiredReviewLensIds` remains as the
     // census it always was.
     councilPolicy = evaluateCouncilPolicy({
-      runs: lensRuns.map(({ job, activeJob, lensResult }) => ({
+      runs: lensRuns.map(({ job, activeJob, lensResult, attempts }) => ({
         role: job.role || "reviewer",
         lensId: job.lens.id,
         modelLabel: activeJob.model.label,
         conclusion: lensResult.conclusion,
+        slowServingFailed: lensResult.conclusion === "failure" && attempts[0]?.failureClass === "slow_serving",
       })),
       configuredMaxDegradedLenses: inputs.maxDegradedLenses,
     });
@@ -995,6 +1000,9 @@ async function run(): Promise<void> {
         model === finalModel ? prompt : (failoverPromptFor?.(model) ?? prompt),
         {
           ...finalInputs,
+          ...(overrides?.ignoreServingProviders ? {
+            openRouterProviderPreferences: withIgnoredServingProviders(finalInputs.openRouterProviderPreferences, overrides.ignoreServingProviders),
+          } : {}),
           provider: model.provider,
           model: model.model,
           ...(overrides?.runTimeoutSeconds !== undefined ? { runTimeoutSeconds: overrides.runTimeoutSeconds } : {}),

@@ -24,7 +24,13 @@ import { spawn } from "child_process";
 import { writeFileSync, mkdirSync, existsSync } from "fs";
 import { dirname, join, resolve } from "path";
 import { writeRoutingConfig } from "./openrouter-routing.js";
-import { lookupGenerationRecord, isGenerationLookupApplicable } from "./openrouter-generation.js";
+import { OpenRouterGenerations } from "./openrouter-generation.js";
+import {
+  CumulativeServingRate,
+  SLOW_SERVING_CHECKPOINTS_SECONDS,
+  SLOW_SERVING_FLOOR_TOKENS_PER_SECOND,
+  type ServingCheckpoint,
+} from "./slow-serving.js";
 import { reasoningBudgets,
   REASONING_MAX_TOKENS_ENV, REASONING_MODES_ENV, REASONING_THINKING_ENV, REASONING_TELEMETRY_PREFIX, REASONING_NOT_APPLICABLE,
   parseReasoningTelemetry, piThinkingLevel, validateReasoningSchedule,
@@ -388,6 +394,10 @@ export async function runPi(
   let reasoning: ReasoningTelemetry | undefined;
   let reasoningObserved = false;
   const startTime = Date.now();
+  let servingRate: CumulativeServingRate | undefined;
+  const servingCheckpoints: ServingCheckpoint[] = [];
+  const generations = new OpenRouterGenerations(process.env.OPENROUTER_API_KEY);
+  let slowGenerationIds: string[] = [];
   let sessionId: string | undefined;
   let toolCount = 0;
   let toolErrorCount = 0;
@@ -440,6 +450,7 @@ export async function runPi(
     let forceKillTimer: ReturnType<typeof setTimeout> | undefined;
     let idleTimer: ReturnType<typeof setTimeout> | undefined;
     let firstTurnTimer: ReturnType<typeof setTimeout> | undefined;
+    const servingTimers: ReturnType<typeof setTimeout>[] = [];
     let sawToolCall = false;
 
     const clearIdleTimer = () => {
@@ -449,6 +460,11 @@ export async function runPi(
     const clearFirstTurnTimer = () => {
       if (firstTurnTimer) clearTimeout(firstTurnTimer);
       firstTurnTimer = undefined;
+    };
+
+    const clearServingTimers = () => {
+      for (const timer of servingTimers) clearTimeout(timer);
+      servingTimers.length = 0;
     };
 
     // The FIRST terminal condition wins. A later timer callback — or a close
@@ -463,6 +479,7 @@ export async function runPi(
       console.error(message);
       clearIdleTimer();
       clearFirstTurnTimer();
+      clearServingTimers();
       killPiProcess(child.pid, "SIGTERM");
       forceKillTimer = setTimeout(() => {
         if (!settled && child.exitCode === null) {
@@ -633,6 +650,37 @@ export async function runPi(
       // block would false-stall while a genuinely hung request in an unselected
       // phase would not be caught.
       noteStreamActivity(typeof event?.type === "string" ? event.type : undefined);
+      if (!servingRate && !terminationMessage && inputs.mode === "review" &&
+          (inputs.provider === "openrouter" || inputs.model?.startsWith("openrouter/"))) {
+        const rate = new CumulativeServingRate(performance.now());
+        servingRate = rate;
+        for (const seconds of SLOW_SERVING_CHECKPOINTS_SECONDS) {
+          const sample = () => {
+            if (settled || terminationMessage) return;
+            const reading = rate.measure(performance.now());
+            if (!reading) {
+              // Timer implementations can wake just before the monotonic boundary.
+              servingTimers.push(setTimeout(sample, 1));
+              return;
+            }
+            const { generationIds, ...checkpoint } = reading;
+            servingCheckpoints.push(checkpoint);
+            console.log(
+              `pi serving checkpoint ${checkpoint.checkpointSeconds}s: ` +
+              `${checkpoint.tokensPerSecond.toFixed(1)} output tokens/s ` +
+              `(floor ${SLOW_SERVING_FLOOR_TOKENS_PER_SECOND}, estimated=${checkpoint.estimated})`,
+            );
+            if (checkpoint.slow) {
+              slowGenerationIds = generationIds;
+              terminatePi(
+                `pi slow serving: ${checkpoint.tokensPerSecond.toFixed(1)} cumulative output tokens/s`,
+                "slow_serving",
+              );
+            }
+          };
+          servingTimers.push(setTimeout(sample, seconds * 1000));
+        }
+      }
 
       // Structured provider status, if this event carries one. Recorded rather
       // than acted on: the terminal class is decided once, at settlement.
@@ -689,6 +737,17 @@ export async function runPi(
         case "message_update": {
           const update = event.assistantMessageEvent;
           if (!update) break;
+          const message: PiAssistantMessage | undefined = update.partial?.responseId
+            ? update.partial
+            : event.message ?? update.partial;
+          if (message?.provider === "openrouter" && message.responseId) {
+            const id = message.responseId;
+            generations.observe(message);
+            if ((update.type === "text_delta" || update.type === "thinking_delta" || update.type === "toolcall_delta") &&
+                typeof update.delta === "string" && update.delta.length && inputs.mode === "review" && !terminationMessage) {
+              servingRate?.delta(id, Buffer.byteLength(update.delta));
+            }
+          }
           if (update.type === "text_delta") {
             streamingText += update.delta || "";
             onProgress?.({ type: "text" });
@@ -702,6 +761,12 @@ export async function runPi(
           const msg = event.message;
           if (msg?.role === "assistant") {
             finalAssistant = msg;
+            const outputTokens = firstNonNegativeInteger(
+              msg.usage?.output, msg.usage?.outputTokens, msg.usage?.completionTokens,
+            );
+            generations.observe(msg, true, outputTokens);
+            if (msg.provider === "openrouter" && msg.responseId)
+              servingRate?.finish(msg.responseId, outputTokens);
             if (msg.errorMessage) lastErrorMessage = msg.errorMessage;
             // Counted here, once per model call. agent_end repeats every message.
             promptUsage = addPromptUsage(promptUsage, msg.usage);
@@ -720,6 +785,9 @@ export async function runPi(
             if (promptUsage === undefined) {
               for (const m of messages) promptUsage = addPromptUsage(promptUsage, m.usage);
             }
+            for (const message of messages) generations.observe(message, true, firstNonNegativeInteger(
+              message.usage?.output, message.usage?.outputTokens, message.usage?.completionTokens,
+            ));
             finalAssistant = messages[messages.length - 1];
             if (finalAssistant?.errorMessage) lastErrorMessage = finalAssistant.errorMessage;
           }
@@ -734,6 +802,7 @@ export async function runPi(
       clearTimeout(timeoutTimer);
       clearIdleTimer();
       clearFirstTurnTimer();
+      clearServingTimers();
       if (forceKillTimer) clearTimeout(forceKillTimer);
       const telemetry = streamTelemetry();
       const elapsed = (Date.now() - startTime) / 1000;
@@ -772,19 +841,31 @@ export async function runPi(
         providerFailureClass = classifyProviderStatus(messageProviderError.status);
       }
 
-      // EHAC-2280 AC #1. Which OpenRouter endpoint actually served this run — the one
-      // thing `modelLabel` cannot tell us, and the difference between "the review
-      // timed out" and "the review was routed somewhere slow".
-      //
-      // Deliberately AWAITED before resolving, so the value lands on the same
-      // PiRunResult as the run it describes rather than arriving after the coverage
-      // record is written. Bounded by construction (see openrouter-generation.ts) and
-      // incapable of throwing, so it can neither hang nor fail the review; the worst
-      // case is ~10s of extra settlement against a 900s per-run budget.
-      //
-      // Also runs on the FAILURE path on purpose: a lens that failed is exactly the
-      // one whose serving endpoint is worth knowing.
-      const generationFields = await captureGeneration(finalAssistant);
+      const { last, ...generationFields } = await generations.settle(
+        finalAssistant?.provider === "openrouter" ? finalAssistant.responseId : undefined,
+        slowGenerationIds,
+        inputs.openRouterProviderPreferences?.ignore,
+      );
+      for (const generation of generationFields.generationRouting?.generations ?? []) {
+        console.log(
+          `pi generation ${generation.responseId} at ${generation.timestamp} served by ${generation.provider ?? "unreported"}` +
+          ` · output_tokens=${generation.outputTokens ?? "?"} · latency=${generation.latencyMs ?? "?"}ms`,
+        );
+      }
+      const lastGeneration = last ? {
+        servingProvider: last.servingProvider,
+        quantization: last.quantization,
+        nativeTokensReasoning: last.nativeTokensReasoning,
+        generationTimeMs: last.generationTimeMs,
+        latencyMs: last.latencyMs,
+        responseId: finalAssistant?.responseId,
+      } : {};
+      if (last?.servingProvider) {
+        console.log(
+          `pi served by: ${last.servingProvider} · reasoning_tokens=${last.nativeTokensReasoning ?? "n/a"}` +
+          ` · generation_time=${last.generationTimeMs ?? "?"}ms · latency=${last.latencyMs ?? "?"}ms`,
+        );
+      }
 
       const missingReasoning = needsReasoningExtension(inputs) && !reasoningObserved;
       const otherwiseSuccessful = !terminationMessage && code === 0 && Boolean(output) && !isErrorStop;
@@ -804,7 +885,9 @@ export async function runPi(
             modelLabel: usage.modelLabel,
             source: usage.source,
           },
+          ...lastGeneration,
           ...generationFields,
+          ...(servingCheckpoints.length ? { servingCheckpoints } : {}),
           ...telemetry,
         });
       } else {
@@ -845,7 +928,9 @@ export async function runPi(
           messageProviderError.ineligibilityReasons.length > 0
             ? { providerIneligibilityReasons: messageProviderError.ineligibilityReasons }
             : {}),
+          ...lastGeneration,
           ...generationFields,
+          ...(servingCheckpoints.length ? { servingCheckpoints } : {}),
           ...telemetry,
         });
       }
@@ -857,6 +942,7 @@ export async function runPi(
       clearTimeout(timeoutTimer);
       clearIdleTimer();
       clearFirstTurnTimer();
+      clearServingTimers();
       if (forceKillTimer) clearTimeout(forceKillTimer);
       const telemetry = streamTelemetry();
       const elapsed = (Date.now() - startTime) / 1000;
@@ -885,35 +971,6 @@ export async function runPi(
       });
     });
   });
-}
-
-/**
- * Resolve the OpenRouter serving-endpoint fields for one settled run (EHAC-2280).
- *
- * Returns `{}` — genuinely ABSENT fields, not nulls — for any run the lookup does not
- * apply to. That distinction is the whole contract: a non-OpenRouter review's
- * coverage record stays byte-identical to what it was before this existed, while an
- * OpenRouter run that could not be resolved records an honest `null` meaning "not
- * reported". Writing nulls for both would make the two indistinguishable.
- */
-async function captureGeneration(
-  msg: PiAssistantMessage | undefined,
-): Promise<Partial<PiRunResult>> {
-  const subject = { responseId: msg?.responseId, provider: msg?.provider };
-  // elek's own process holds the key (buildPiEnv passes the SAME value through to pi),
-  // so no new credential plumbing is introduced by this lookup.
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  if (!isGenerationLookupApplicable(subject, apiKey)) return {};
-
-  const record = await lookupGenerationRecord(subject, { apiKey });
-  if (record.servingProvider) {
-    console.log(
-      `pi served by: ${record.servingProvider} · reasoning_tokens=${
-        record.nativeTokensReasoning ?? "n/a"
-      } · generation_time=${record.generationTimeMs ?? "?"}ms · latency=${record.latencyMs ?? "?"}ms`,
-    );
-  }
-  return { ...record, responseId: subject.responseId };
 }
 
 /** Concatenate the text content blocks of an assistant message. */

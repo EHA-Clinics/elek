@@ -32,6 +32,7 @@ export interface CouncilPolicyRun {
   lensId?: string;
   modelLabel?: string;
   conclusion: "success" | "failure";
+  slowServingFailed?: boolean;
 }
 
 export interface CouncilPolicyResult {
@@ -133,6 +134,13 @@ export function evaluateCouncilPolicy(params: {
       ...base,
       status: "breached",
       message: `${census} A validator role did not succeed, so nothing independently audited or reconciled the lens findings.`,
+    };
+  }
+  if (failedReviewers.some((run) => run.slowServingFailed)) {
+    return {
+      ...base,
+      status: "breached",
+      message: `${census} A reviewer with slow serving could not complete on a replacement route.`,
     };
   }
   if (reviewers.length > 0 && failedReviewers.length >= reviewers.length) {

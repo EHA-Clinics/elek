@@ -27,7 +27,7 @@
  * key and callers may have a considered reason; nothing here encourages it.
  */
 
-import { mkdirSync, writeFileSync } from "fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "fs";
 import { join } from "path";
 
 /**
@@ -162,23 +162,12 @@ export function writeRoutingConfig(
 ): string | undefined {
   if (!preferences) return undefined;
 
-  // PER-MODEL, and that is load-bearing (EHAC-2294). A council runs its reviewer
-  // lenses CONCURRENTLY (`Promise.all` in entrypoints/run.ts), and every lens reaches
-  // this function through its own `runPi` call. A single shared `pi-agent` directory
-  // therefore had N lenses racing to write ONE `models.json` whose `modelOverrides`
-  // holds exactly one key: last writer won, and every lens whose model was not that
-  // key ran with NO `provider` object at all — silently, because the input still
-  // echoed correctly in the workflow log.
-  //
-  // Measured on eha_care before this fix: `deepseek-v4-flash` (the `tests` lens, the
-  // only lens on that model) kept being served by an endpoint the caller had put in
-  // `ignore`, while `deepseek-v4-pro` — used by 4 of 6 lenses and so the likeliest
-  // last writer — did not.
-  //
-  // Two lenses sharing a model write byte-identical content to the same path, which is
-  // harmless; lenses with different models can no longer collide.
-  const agentDir = join(tmpDir, "pi-agent", modelSlug(model));
-  mkdirSync(agentDir, { recursive: true });
+  // Concurrent lenses may use the same model, but a slow-serving retry has a
+  // different ignore list. Allocate the config before spawn and isolate every
+  // attempt so another lens cannot adopt its routing.
+  const routingRoot = join(tmpDir, "pi-agent");
+  mkdirSync(routingRoot, { recursive: true });
+  const agentDir = mkdtempSync(join(routingRoot, `${modelSlug(model)}-`));
   writeFileSync(
     join(agentDir, "models.json"),
     JSON.stringify(buildModelsJson(model, preferences), null, 2),

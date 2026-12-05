@@ -38,6 +38,7 @@
  * look like "the mechanism does not work". The retry is capped, sleeps a fixed
  * interval, and only ever retries the two statuses that can plausibly clear.
  */
+import { SLOW_SERVING_FLOOR_TOKENS_PER_SECOND } from "./slow-serving.js";
 
 /** What one lookup can report. Every field is nullable and null means "not reported". */
 export interface OpenRouterGenerationRecord {
@@ -70,6 +71,7 @@ export interface OpenRouterGenerationRecord {
   generationTimeMs: number | null;
   /** Provider-reported time to first token, milliseconds. */
   latencyMs: number | null;
+  nativeTokensCompletion?: number;
 }
 
 /** The single shape every non-reporting path returns. Frozen so it cannot be mutated. */
@@ -117,6 +119,7 @@ export interface GenerationLookupOptions {
   attempts?: number;
   retryDelayMs?: number;
   timeoutMs?: number;
+  signal?: AbortSignal;
   /** Injected for tests. Production passes nothing and gets the platform versions. */
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
@@ -173,6 +176,7 @@ export async function lookupGenerationRecord(
     attempts = OPENROUTER_GENERATION_ATTEMPTS,
     retryDelayMs = OPENROUTER_GENERATION_RETRY_MS,
     timeoutMs = OPENROUTER_GENERATION_TIMEOUT_MS,
+    signal: cancellation,
     fetchImpl = globalThis.fetch,
     sleep = defaultSleep,
     warn = (m: string) => console.warn(m),
@@ -192,15 +196,16 @@ export async function lookupGenerationRecord(
 
   const url = `${baseUrl}/generation?id=${encodeURIComponent(responseId)}`;
 
-  for (let attempt = 1; attempt <= attempts; attempt++) {
+  for (let attempt = 1; attempt <= attempts && !cancellation?.aborted; attempt++) {
     let status: number | undefined;
     try {
       // AbortSignal.timeout is not assumed present — this also runs under bun and
       // under whatever Node the runner image ships.
-      const signal =
+      const deadline =
         typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
           ? AbortSignal.timeout(timeoutMs)
           : undefined;
+      const signal = cancellation && deadline ? AbortSignal.any([cancellation, deadline]) : cancellation ?? deadline;
       const res = await fetchImpl(url, {
         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
         ...(signal ? { signal } : {}),
@@ -211,7 +216,7 @@ export async function lookupGenerationRecord(
         const body = (await res.json()) as { data?: Record<string, unknown> } | null;
         const data = body?.data;
         const servingProvider = nonEmptyStringOrNull(data?.provider_name);
-        if (!servingProvider) {
+        if (!servingProvider || /[\r\n]/.test(servingProvider) || servingProvider.length > 100) {
           // A record arrived and named nobody. Reporting the other fields off it
           // would be reporting metrics for an endpoint we cannot identify, so the
           // whole record degrades to "not reported" together.
@@ -221,7 +226,9 @@ export async function lookupGenerationRecord(
           );
           return GENERATION_NOT_REPORTED;
         }
+        const completion = finiteNumberOrNull(data?.native_tokens_completion);
         return {
+          ...(completion !== null ? { nativeTokensCompletion: completion } : {}),
           servingProvider,
           quantization: null,
           nativeTokensReasoning: finiteNumberOrNull(data?.native_tokens_reasoning),
@@ -259,8 +266,191 @@ export async function lookupGenerationRecord(
       }
     }
 
-    await sleep(retryDelayMs);
+    if (!cancellation?.aborted) await sleep(retryDelayMs);
   }
 
   return GENERATION_NOT_REPORTED;
+}
+
+export interface GenerationRouting {
+  generations: Array<{
+    responseId: string;
+    provider: string | null;
+    latencyMs: number | null;
+    timestamp: string;
+    outputTokens: number | null;
+  }>;
+  providers: Array<{
+    provider: string | null;
+    count: number;
+    latencyMedianMs: number | null;
+    latencyMaxMs: number | null;
+  }>;
+}
+
+export function summarizeGenerationRouting(
+  generations: GenerationRouting["generations"],
+): GenerationRouting {
+  const groups = new Map<string | null, Array<number | null>>();
+  for (const { provider, latencyMs } of generations) {
+    const values = groups.get(provider) ?? [];
+    values.push(latencyMs);
+    groups.set(provider, values);
+  }
+  const providers = Array.from(groups, ([provider, values]) => {
+    const latencies = values.filter((value): value is number => value !== null).sort((a, b) => a - b);
+    const middle = Math.floor(latencies.length / 2);
+    return {
+      provider,
+      count: values.length,
+      latencyMedianMs: latencies.length
+        ? ((latencies[middle] + latencies[Math.floor((latencies.length - 1) / 2)]) / 2)
+        : null,
+      latencyMaxMs: latencies.at(-1) ?? null,
+    };
+  });
+  return { generations, providers };
+}
+
+/** Resolve display names using the gateway's provider directory, without guesses. */
+export async function providerIgnoreSlugs(
+  names: readonly string[],
+  signal: AbortSignal,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string[]> {
+  if (!names.length) return [];
+  try {
+    const response = await fetchImpl(`${OPENROUTER_API_BASE}/providers`, { signal });
+    if (!response.ok) return [];
+    const body = await response.json() as { data?: Array<{ name?: unknown; slug?: unknown }> };
+    const slugs = names.map((name) => {
+      const matches = body.data?.filter((row) => row.name === name);
+      const slug = matches?.length === 1 ? matches[0].slug : null;
+      return typeof slug === "string" && /^[a-z0-9][a-z0-9_-]*$/.test(slug) ? slug : null;
+    });
+    return slugs.every((slug): slug is string => slug !== null) ? [...new Set(slugs)] : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A cumulative slow measurement attributes the route by itself only when
+ * every contributing ID names the same provider. Otherwise require a measured
+ * slow generation on a provider before excluding it. An interrupted final ID
+ * may have no record yet, which must not discard earlier measured evidence.
+ */
+export function slowProviderNames(
+  records: readonly (OpenRouterGenerationRecord | undefined)[],
+): string[] {
+  const names = records.map((record) => record?.servingProvider);
+  if (names[0] && names.every((name) => name === names[0])) return [names[0]];
+  const slow = new Set<string>();
+  for (const record of records) {
+    if (record?.servingProvider && record.generationTimeMs && record.generationTimeMs > 0 &&
+        record.nativeTokensCompletion !== undefined && record.nativeTokensCompletion >= 0 &&
+        record.nativeTokensCompletion * 1000 / record.generationTimeMs < SLOW_SERVING_FLOOR_TOKENS_PER_SECOND) {
+      slow.add(record.servingProvider);
+    }
+  }
+  return [...slow];
+}
+
+interface TrackedGeneration {
+  responseId: string;
+  timestamp: string;
+  outputTokens?: number;
+  record?: OpenRouterGenerationRecord;
+}
+
+/** Prefetch completed IDs during the run. All remaining lookups share one closing budget. */
+export class OpenRouterGenerations {
+  private readonly generations = new Map<string, TrackedGeneration>();
+  private readonly pending: TrackedGeneration[] = [];
+  private readonly abort = new AbortController();
+  private active = 0;
+  private drained?: () => void;
+
+  constructor(private readonly apiKey: string | undefined) {}
+
+  observe(subject: GenerationLookupSubject, completed = false, outputTokens?: number): void {
+    if (subject.provider !== "openrouter" || typeof subject.responseId !== "string" ||
+        !/^[A-Za-z0-9._:-]{1,128}$/.test(subject.responseId)) return;
+    const id = subject.responseId;
+    let tracked = this.generations.get(id);
+    if (!tracked) {
+      tracked = { responseId: id, timestamp: new Date().toISOString() };
+      this.generations.set(id, tracked);
+    }
+    if (completed) {
+      tracked.outputTokens ??= outputTokens;
+      this.enqueue(tracked);
+    }
+  }
+
+  private readonly scheduled = new Set<TrackedGeneration>();
+
+  private enqueue(tracked: TrackedGeneration): void {
+    if (!this.apiKey || this.scheduled.has(tracked)) return;
+    this.scheduled.add(tracked);
+    this.pending.push(tracked);
+    this.pump();
+  }
+
+  private pump(): void {
+    if (this.abort.signal.aborted) return;
+    while (this.active < 4 && this.pending.length) {
+      const tracked = this.pending.shift()!;
+      this.active++;
+      void lookupGenerationRecord({ provider: "openrouter", responseId: tracked.responseId }, {
+        apiKey: this.apiKey,
+        signal: this.abort.signal,
+        warn: () => {},
+      }).then((record) => { tracked.record = record; }).finally(() => {
+        this.active--;
+        this.pump();
+        if (!this.active && !this.pending.length) this.drained?.();
+      });
+    }
+  }
+
+  async settle(lastId: string | undefined, slowIds: readonly string[], previousIgnore: unknown): Promise<{
+    last?: OpenRouterGenerationRecord;
+    generationRouting?: GenerationRouting;
+    slowServingProviders?: string[];
+  }> {
+    if (!this.generations.size) return {};
+    for (const id of [lastId, ...slowIds]) {
+      const tracked = id ? this.generations.get(id) : undefined;
+      if (tracked) this.enqueue(tracked);
+    }
+    for (const tracked of this.generations.values()) this.enqueue(tracked);
+
+    const budget = setTimeout(() => { this.abort.abort(); this.drained?.(); }, 12_000);
+    try {
+      if (this.active || this.pending.length) await new Promise<void>((resolve) => { this.drained = resolve; });
+      const generations = Array.from(this.generations.values(), ({ responseId, timestamp, outputTokens, record }) => ({
+        responseId,
+        timestamp,
+        provider: record?.servingProvider ?? null,
+        outputTokens: record?.nativeTokensCompletion ?? outputTokens ?? null,
+        latencyMs: record?.latencyMs ?? null,
+      }));
+      const last = lastId && this.generations.has(lastId)
+        ? this.generations.get(lastId)?.record ?? GENERATION_NOT_REPORTED
+        : undefined;
+      const provedNames = slowProviderNames(slowIds.map((id) => this.generations.get(id)?.record));
+      const slugs = this.abort.signal.aborted ? [] : await providerIgnoreSlugs(provedNames, this.abort.signal);
+      const ignore = Array.isArray(previousIgnore) ? previousIgnore : [];
+      const additions = slugs.filter((slug) => !ignore.some((name) => typeof name === "string" && name.toLowerCase() === slug));
+      return {
+        ...(last && this.apiKey ? { last } : {}),
+        generationRouting: summarizeGenerationRouting(generations),
+        ...(additions.length ? { slowServingProviders: additions } : {}),
+      };
+    } finally {
+      clearTimeout(budget);
+      this.abort.abort();
+    }
+  }
 }

@@ -4,6 +4,7 @@ import { executeLensWithRetry } from "../src/review/lens-execution";
 import { executeSynthesisWithFailover } from "../src/review/synthesis-execution";
 import { assessSerialBudget } from "../src/review/serial-budget";
 import { evaluateCouncilPolicy } from "../src/review/council-policy";
+import { resolveLensRetry, selectFailoverModel } from "../src/review/strategy";
 import type { PiRunResult } from "../src/types";
 
 const model = { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1017", label: "audit" };
@@ -70,6 +71,23 @@ describe("slow serving", () => {
     expect(result.lensResult.conclusion).toBe("failure");
     expect(result.failoverUsed).toBe(false);
     expect(result.attemptMetrics.map((row) => row.failureClass)).toEqual(["slow_serving", "slow_serving"]);
+  });
+
+  it("keeps each Eha council model on its own route for slow serving", () => {
+    const minimax = { provider: "openrouter", model: "minimax/minimax-m3", label: "M3" };
+    const glmFlash = { provider: "openrouter", model: "z-ai/glm-5.3-flash", label: "Design" };
+    const validator = { provider: "openrouter", model: "deepseek/deepseek-v4.1-flash", label: "Validator" };
+    const roster = [minimax, glmFlash, minimax, minimax];
+    for (const assignedModel of [minimax, glmFlash, model, fallback, validator]) {
+      const decision = resolveLensRetry({
+        conclusion: "failure", failureClass: "slow_serving", attemptsSoFar: 1,
+        assignedModel, roster, slowServingProviders: ["cohere"],
+      });
+      expect(decision).toMatchObject({ retry: true, model: assignedModel, failover: false,
+        ignoreServingProviders: ["cohere"] });
+    }
+    expect(selectFailoverModel({ assigned: minimax, roster })).toBe(glmFlash);
+    expect(selectFailoverModel({ assigned: glmFlash, roster })).toBe(minimax);
   });
 
   it("preserves unrelated preferences and the first attempt's ignore list", () => {

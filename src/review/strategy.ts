@@ -251,7 +251,12 @@ function slowServingRetry(model: ModelSpec, attempts: number, providers: string[
     return { retry: false, failover: false, reason: "the slow-serving retry budget is exhausted" };
   }
   if (!providers?.length) {
-    return { retry: false, failover: false, reason: "no serving provider could be proved for the slow window" };
+    return {
+      retry: true,
+      model,
+      failover: false,
+      reason: "slow_serving_unattributed: retrying once on the same model with unchanged provider routing",
+    };
   }
   return {
     retry: true,

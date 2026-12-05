@@ -135,9 +135,66 @@ describe("slow serving", () => {
     expect(result.failoverUsed).toBe(false);
     expect(result.result.conclusion).toBe("failure");
   });
+
+  it("keeps the same synthesis budget when the slow provider is unreported", async () => {
+    const calls: unknown[] = [];
+    const warnings: string[] = [];
+    await executeSynthesisWithFailover({
+      validator: model,
+      deps: {
+        runAttempt: async (used, _, overrides) => {
+          calls.push([used, overrides]);
+          return { ...slow(), slowServingProviders: undefined };
+        },
+        retryBudget: () => ({ validatorSeconds: 1200, jobTimeoutMinutes: 65, elapsedSeconds: 2700, jobElapsedSeconds: 2737 }),
+        warn: message => warnings.push(message),
+      },
+    });
+    expect(calls).toEqual([[model, undefined], [model, { runTimeoutSeconds: 900 }]]);
+    expect(warnings.join("\n")).toContain("slow_serving_unattributed");
+  });
 });
 
 describe("generation route evidence", () => {
+  it("retries once with unchanged routing when all six generation lookups return 404", async () => {
+    const requests: URL[] = [];
+    const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async request => {
+      requests.push(new URL(String(request)));
+      return new Response(null, { status: 404 });
+    });
+    try {
+      const calls: unknown[] = [];
+      const warnings: string[] = [];
+      const result = await executeLensWithRetry({
+        job: { lens: { id: "audit", title: "Audit", focus: "Audit" }, model, role: "validator-review" },
+        roster: [fallback],
+        validatorReviewFailoverModel: fallback,
+        deps: {
+          warn: message => warnings.push(message),
+          runAttempt: async (job, _, overrides) => {
+            calls.push([job.model, overrides]);
+            if (calls.length === 2) return { ...slow(), slowServingProviders: undefined };
+            const generations = new OpenRouterGenerations("fixture-key");
+            generations.observe({ provider: "openrouter", responseId: "gen-interrupted" });
+            const proof = await generations.settle("gen-interrupted", ["gen-interrupted"], ["digitalocean"]);
+            expect(proof.generationRouting?.generations.map(row => row.provider)).toEqual([null]);
+            return { ...slow(), slowServingProviders: proof.slowServingProviders };
+          },
+        },
+      });
+      expect(requests.map(url => url.pathname + url.search)).toEqual(
+        Array(6).fill("/api/v1/generation?id=gen-interrupted"),
+      );
+      expect(calls).toEqual([[model, undefined], [model, undefined]]);
+      expect(result.failoverUsed).toBe(false);
+      expect(result.lensResult.conclusion).toBe("failure");
+      expect(result.attemptMetrics.map(row => row.failureClass)).toEqual(["slow_serving", "slow_serving"]);
+      expect(warnings.join("\n")).toContain("slow_serving_unattributed");
+    } finally {
+      fetchMock.mockRestore();
+    }
+  }, 20_000);
+
   it("retries on the same model using completed slow generations when the interrupted lookup exhausts the drain", async () => {
     const requests: string[] = [];
     const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (request, init) => {
